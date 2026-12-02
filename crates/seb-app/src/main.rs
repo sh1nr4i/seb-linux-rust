@@ -107,6 +107,10 @@ fn main() -> ExitCode {
     if std::env::var_os("SOUP_GSSAPI_BLOCKLISTED_URIS").is_none() {
         std::env::set_var("SOUP_GSSAPI_BLOCKLISTED_URIS", "https://,http://");
     }
+    // Avoid WebKitGTK 2.54+ DMA-BUF renderer stalls/freezes on Wayland/hybrid GPUs
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
     // Avoid GStreamer 1.28 + PipeWire DMA-BUF / GL sink camera flicker & black-frame-on-restart in WebKitGTK 2.54+
     if std::env::var_os("WEBKIT_GST_DMABUF_SINK_DISABLED").is_none() {
         std::env::set_var("WEBKIT_GST_DMABUF_SINK_DISABLED", "1");

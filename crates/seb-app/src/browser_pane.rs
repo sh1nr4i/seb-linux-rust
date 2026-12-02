@@ -19,7 +19,8 @@ use webkit2gtk::{
     ResponsePolicyDecisionExt, ScriptDialogType, SettingsExt, URIRequestExt, URIResponseExt,
     UserContentInjectedFrames, UserContentManager, UserContentManagerExt,
     UserMediaPermissionRequest, UserMediaPermissionRequestExt, UserScript,
-    UserScriptInjectionTime, WebContext, WebInspectorExt, WebView, WebViewExt,
+    UserScriptInjectionTime, WebContext, WebInspectorExt, WebProcessTerminationReason, WebView,
+    WebViewExt,
 };
 
 pub const TITLE_BAR_HEIGHT: i32 = 26;
@@ -493,6 +494,16 @@ impl BrowserPane {
             }
             ClipboardPolicy::Allow => {}
         }
+
+        // Work around WebKitGTK 2.54 + libsoup 3.8 top-level cross-site cookie readback bug
+        // (e.g. OIDC/SSO login flows that verify `document.cookie` immediately after redirect).
+        ucm.add_script(&UserScript::new(
+            assets::COOKIE_READBACK_WORKAROUND_JS,
+            UserContentInjectedFrames::TopFrame,
+            UserScriptInjectionTime::Start,
+            &[],
+            &[],
+        ));
 
         let web_view = WebView::builder()
             .web_context(context)
@@ -1526,6 +1537,40 @@ impl BrowserPane {
                     req.cancel();
                 }
                 true
+            });
+        }
+
+        // Auto-recover if WebKitWebProcess crashes or freezes/terminates unexpectedly
+        {
+            let act = Rc::clone(&on_action);
+            let last_recover: Rc<RefCell<Option<std::time::Instant>>> =
+                Rc::new(RefCell::new(None));
+            let rapid_count: Rc<Cell<u32>> = Rc::new(Cell::new(0));
+            web_view.connect_web_process_terminated(move |wv, reason| {
+                if reason == WebProcessTerminationReason::TerminatedByApi {
+                    return;
+                }
+                let now = std::time::Instant::now();
+                let mut prev = last_recover.borrow_mut();
+                if prev.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(5)) {
+                    rapid_count.set(rapid_count.get() + 1);
+                } else {
+                    rapid_count.set(0);
+                }
+                *prev = Some(now);
+                drop(prev);
+
+                act(PaneAction::Log(format!(
+                    "WebKitWebProcess terminated ({reason:?}); recovering..."
+                )));
+                if rapid_count.get() < 3 {
+                    let wv_weak = wv.downgrade();
+                    glib::idle_add_local_once(move || {
+                        if let Some(w) = wv_weak.upgrade() {
+                            w.reload();
+                        }
+                    });
+                }
             });
         }
 

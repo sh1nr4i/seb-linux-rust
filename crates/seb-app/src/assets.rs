@@ -118,6 +118,294 @@ pub const PAGE_ZOOM_BLOCK_JS: &str = r#"(function () {
   }, { capture: true, passive: false });
 }());"#;
 
+/// Workaround for WebKitGTK 2.54 + libsoup 3.8 top-level cross-site navigation bug
+/// where `WebCookieCache` / `libsoup` `SameSite=Lax` filtering can return an empty
+/// string on immediate `document.cookie` read-after-write even though
+/// `WebKitNetworkProcess` accepted and persisted the cookie (e.g. OIDC/SSO login
+/// flows that verify cookies synchronously via `document.cookie`).
+pub const COOKIE_READBACK_WORKAROUND_JS: &str = r#"(function () {
+  'use strict';
+  if (window.top !== window.self) return;
+  if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
+
+  var desc = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie')
+    || Object.getOwnPropertyDescriptor(HTMLDocument.prototype, 'cookie');
+  if (!desc || typeof desc.get !== 'function' || typeof desc.set !== 'function') return;
+
+  var pending = Object.create(null);
+  var upgraded = Object.create(null);
+  var pendingCount = 0;
+  var FALLBACK_TTL_MS = 30000;
+
+  function defaultCookiePath(pathname) {
+    if (!pathname || pathname.charAt(0) !== '/') return '/';
+    var lastSlash = pathname.lastIndexOf('/');
+    if (lastSlash <= 0) return '/';
+    return pathname.slice(0, lastSlash);
+  }
+
+  function pathMatches(cookiePath, currentPath) {
+    var cur = currentPath || '/';
+    if (cur === cookiePath) return true;
+    if (cur.indexOf(cookiePath) !== 0) return false;
+    return cookiePath.charAt(cookiePath.length - 1) === '/' || cur.charAt(cookiePath.length) === '/';
+  }
+
+  function domainMatches(cookieDomain, host) {
+    if (!cookieDomain) return true;
+    var h = (host || '').toLowerCase();
+    var d = cookieDomain.replace(/^\./, '').toLowerCase();
+    if (!d) return true;
+    if (d === h) return true;
+    if (d.indexOf('.') === -1) return false;
+    return h.length > d.length && h.slice(h.length - d.length - 1) === '.' + d;
+  }
+
+  function parseCookieAssignment(raw) {
+    var parts = raw.split(';');
+    var first = parts[0] || '';
+    var eq = first.indexOf('=');
+    if (eq === -1) return null;
+    var name = first.slice(0, eq).trim();
+    if (!name) return null;
+    var value = first.slice(eq + 1).trim();
+
+    var domain = '';
+    var path = '';
+    var isSecure = false;
+    var isHttpOnly = false;
+    var hasSameSite = false;
+    var hasMaxAge = false;
+    var maxAge = 0;
+    var hasExpires = false;
+    var expiresMs = 0;
+
+    for (var i = 1; i < parts.length; i++) {
+      var seg = parts[i].trim();
+      if (!seg) continue;
+      var aeq = seg.indexOf('=');
+      var k = (aeq === -1 ? seg : seg.slice(0, aeq)).trim().toLowerCase();
+      var v = aeq === -1 ? '' : seg.slice(aeq + 1).trim();
+      if (k === 'domain') {
+        domain = v;
+      } else if (k === 'path') {
+        path = v;
+      } else if (k === 'secure') {
+        isSecure = true;
+      } else if (k === 'httponly') {
+        isHttpOnly = true;
+      } else if (k === 'samesite') {
+        hasSameSite = true;
+      } else if (k === 'max-age') {
+        var parsedAge = parseInt(v, 10);
+        if (!isNaN(parsedAge)) {
+          hasMaxAge = true;
+          maxAge = parsedAge;
+        }
+      } else if (k === 'expires') {
+        var parsedExp = Date.parse(v);
+        if (!isNaN(parsedExp)) {
+          hasExpires = true;
+          expiresMs = parsedExp;
+        }
+      }
+    }
+
+    var now = Date.now();
+    var isDelete = false;
+    var expiresAt = Infinity;
+    if (hasMaxAge) {
+      if (maxAge <= 0) isDelete = true;
+      else expiresAt = now + maxAge * 1000;
+    } else if (hasExpires) {
+      if (expiresMs <= now) isDelete = true;
+      else expiresAt = expiresMs;
+    }
+
+    var resolvedPath = (path && path.charAt(0) === '/')
+      ? path
+      : defaultCookiePath(location.pathname || '/');
+
+    return {
+      name: name,
+      value: value,
+      domain: domain,
+      path: resolvedPath,
+      isSecure: isSecure,
+      isHttpOnly: isHttpOnly,
+      hasSameSite: hasSameSite,
+      isDelete: isDelete,
+      expiresAt: expiresAt
+    };
+  }
+
+  function parseNativePairs(nativeStr) {
+    var pairs = [];
+    if (!nativeStr) return pairs;
+    var parts = nativeStr.split(';');
+    for (var i = 0; i < parts.length; i++) {
+      var seg = parts[i].trim();
+      if (!seg) continue;
+      var eq = seg.indexOf('=');
+      if (eq === -1) {
+        pairs.push({ name: '', value: seg, raw: seg });
+      } else {
+        pairs.push({
+          name: seg.slice(0, eq).trim(),
+          value: seg.slice(eq + 1).trim(),
+          raw: seg
+        });
+      }
+    }
+    return pairs;
+  }
+
+  function nativeHasExact(pairs, name, value) {
+    for (var i = 0; i < pairs.length; i++) {
+      if (pairs[i].name === name && pairs[i].value === value) return true;
+    }
+    return false;
+  }
+
+  function nativeFirstValue(pairs, name) {
+    for (var i = 0; i < pairs.length; i++) {
+      if (pairs[i].name === name) return pairs[i].value;
+    }
+    return undefined;
+  }
+
+  function removePending(name) {
+    if (pending[name]) {
+      delete pending[name];
+      pendingCount--;
+    }
+  }
+
+  function setPending(name, entry) {
+    if (!pending[name]) pendingCount++;
+    pending[name] = entry;
+  }
+
+  Object.defineProperty(document, 'cookie', {
+    configurable: true,
+    enumerable: true,
+    get: function () {
+      var nativeStr = desc.get.call(this);
+      if (pendingCount === 0) return nativeStr;
+      try {
+        var now = Date.now();
+        var curPath = location.pathname || '/';
+        var pairs = parseNativePairs(nativeStr);
+        var out = [];
+        var handled = Object.create(null);
+
+        for (var i = 0; i < pairs.length; i++) {
+          var p = pairs[i];
+          var pend = p.name ? pending[p.name] : null;
+          if (pend) {
+            if (pend.expiresAt <= now) {
+              removePending(p.name);
+              out.push(p.raw);
+            } else if (p.value === pend.value) {
+              // Native store caught up with the write.
+              removePending(p.name);
+              out.push(p.raw);
+            } else if (pend.prevNativeVal !== undefined && p.value === pend.prevNativeVal && pathMatches(pend.path, curPath)) {
+              // Native still holds the pre-write value; present the newly written value.
+              out.push(p.name + '=' + pend.value);
+              handled[p.name] = true;
+            } else {
+              // Native holds a different (e.g. server-updated) value; trust native.
+              removePending(p.name);
+              out.push(p.raw);
+            }
+          } else {
+            out.push(p.raw);
+          }
+        }
+
+        for (var name in pending) {
+          var entry = pending[name];
+          if (!entry) continue;
+          if (entry.expiresAt <= now) {
+            removePending(name);
+            continue;
+          }
+          if (!handled[name] && pathMatches(entry.path, curPath)) {
+            out.push(name + '=' + entry.value);
+          }
+        }
+        return out.join('; ');
+      } catch (e) {
+        return nativeStr;
+      }
+    },
+    set: function (v) {
+      var raw = String(v);
+      var parsed = null;
+      var prevNativeVal;
+      try {
+        parsed = parseCookieAssignment(raw);
+        if (parsed && !parsed.isDelete) {
+          prevNativeVal = nativeFirstValue(parseNativePairs(desc.get.call(this)), parsed.name);
+        }
+      } catch (e) {}
+
+      // Always send the original cookie string to WebKitNetworkProcess first.
+      desc.set.call(this, raw);
+
+      if (!parsed || !navigator.cookieEnabled) return;
+      try {
+        if (parsed.isHttpOnly) return;
+        var isHttps = location.protocol === 'https:';
+        if (parsed.isSecure && !isHttps) return;
+        if (!domainMatches(parsed.domain, location.hostname)) return;
+
+        if (parsed.isDelete) {
+          removePending(parsed.name);
+          if (upgraded[parsed.name] && isHttps && !parsed.hasSameSite) {
+            var delBase = raw.replace(/;\s*$/, '');
+            desc.set.call(this, delBase + (parsed.isSecure ? '' : '; Secure') + '; SameSite=None');
+          }
+          return;
+        }
+
+        if (!pathMatches(parsed.path, location.pathname || '/')) return;
+
+        // Fast path: native readback already reflects the written cookie.
+        var afterPairs = parseNativePairs(desc.get.call(this));
+        if (nativeHasExact(afterPairs, parsed.name, parsed.value)) {
+          removePending(parsed.name);
+          return;
+        }
+
+        // Layer 1: On HTTPS, retry with explicit Secure; SameSite=None so libsoup's
+        // SameSite=Lax default does not hide top-level cookies after cross-site redirect.
+        if (isHttps && !parsed.hasSameSite) {
+          var base = raw.replace(/;\s*$/, '');
+          desc.set.call(this, base + (parsed.isSecure ? '' : '; Secure') + '; SameSite=None');
+          upgraded[parsed.name] = true;
+          var retryPairs = parseNativePairs(desc.get.call(this));
+          if (nativeHasExact(retryPairs, parsed.name, parsed.value)) {
+            removePending(parsed.name);
+            return;
+          }
+        }
+
+        // Layer 2: Short-lived write-through fallback while WebCookieCache catches up
+        // with WebKitNetworkProcess (which already stored the cookie).
+        var cappedExpiry = Math.min(parsed.expiresAt, Date.now() + FALLBACK_TTL_MS);
+        setPending(parsed.name, {
+          value: parsed.value,
+          path: parsed.path,
+          expiresAt: cappedExpiry,
+          prevNativeVal: prevNativeVal
+        });
+      } catch (e) {}
+    }
+  });
+}());"#;
+
 pub const CLIPBOARD_BLOCK_JS: &str = r#"(function () {
   'use strict';
   ['copy', 'cut', 'paste'].forEach(function (ev) {

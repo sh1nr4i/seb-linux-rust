@@ -1286,9 +1286,10 @@ impl SebAppShell {
                     );
                 }
             }
-            // Apply after storage setup so first-party and third-party SSO cookies stay allowed
-            // (WebKitGTK defaults to NoThirdParty!).
-            cm.set_accept_policy(CookieAcceptPolicy::Always);
+            // Apply after storage setup and synchronize with WebKitNetworkProcess so
+            // first-party and third-party SSO cookies (e.g. Microsoft Entra / OIDC) are
+            // guaranteed to be allowed before the first WebView navigation starts.
+            ensure_cookie_policy_sync(&cm);
         }
 
         let bcp47 = system_bcp47_locale();
@@ -4039,6 +4040,34 @@ fn remove_cookie_files(dir: &Path) {
     }
 }
 
+fn pump_gtk_until(done: &AtomicBool, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+        while gtk::events_pending() {
+            gtk::main_iteration_do(false);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn ensure_cookie_policy_sync(cm: &webkit2gtk::CookieManager) {
+    cm.set_accept_policy(CookieAcceptPolicy::Always);
+    let done = Arc::new(AtomicBool::new(false));
+    let matches_always = Arc::new(AtomicBool::new(false));
+    let done_cb = Arc::clone(&done);
+    let matches_cb = Arc::clone(&matches_always);
+    cm.accept_policy(gio::Cancellable::NONE, move |res| {
+        if let Ok(policy) = res {
+            matches_cb.store(policy == CookieAcceptPolicy::Always, Ordering::Release);
+        }
+        done_cb.store(true, Ordering::Release);
+    });
+    pump_gtk_until(&done, Duration::from_millis(800));
+    if done.load(Ordering::Acquire) && !matches_always.load(Ordering::Acquire) {
+        cm.set_accept_policy(CookieAcceptPolicy::Always);
+    }
+}
+
 fn clear_wdm_data_sync(wdm: &WebsiteDataManager, types: WebsiteDataTypes) {
     let done = Arc::new(AtomicBool::new(false));
     let done_cb = Arc::clone(&done);
@@ -4050,13 +4079,7 @@ fn clear_wdm_data_sync(wdm: &WebsiteDataManager, types: WebsiteDataTypes) {
             done_cb.store(true, Ordering::Release);
         },
     );
-    let deadline = Instant::now() + Duration::from_millis(800);
-    while !done.load(Ordering::Acquire) && Instant::now() < deadline {
-        while gtk::events_pending() {
-            gtk::main_iteration_do(false);
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    pump_gtk_until(&done, Duration::from_millis(800));
 }
 
 fn now_nanos() -> u128 {
