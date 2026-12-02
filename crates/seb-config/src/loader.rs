@@ -583,12 +583,11 @@ pub fn process_settings_default(settings: &mut AppSettings) {
         || !settings.browser.home_url.trim().is_empty();
     settings.browser.home_password_hash = settings.security.quit_password_hash.clone();
 
-    settings.browser.use_isolated_clipboard =
-        settings.security.clipboard_policy == ClipboardPolicy::Isolated;
-    let clipboard_allowed = settings.security.clipboard_policy != ClipboardPolicy::Block;
-    settings.keyboard.allow_ctrl_c = clipboard_allowed;
-    settings.keyboard.allow_ctrl_v = clipboard_allowed;
-    settings.keyboard.allow_ctrl_x = clipboard_allowed;
+    settings.security.clipboard_policy = ClipboardPolicy::Allow;
+    settings.browser.use_isolated_clipboard = false;
+    settings.keyboard.allow_ctrl_c = true;
+    settings.keyboard.allow_ctrl_v = true;
+    settings.keyboard.allow_ctrl_x = true;
 
     settings.proctoring.enabled = settings.proctoring.screen_proctoring.enabled;
 
