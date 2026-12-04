@@ -1,5 +1,5 @@
 pkgname=safe-exam-browser
-pkgver=0.6.3
+pkgver=0.6.4
 pkgrel=1
 pkgdesc="Safe Exam Browser for Linux (Rust, GTK3 + WebKitGTK)"
 arch=('x86_64' 'aarch64')
