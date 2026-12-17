@@ -5,7 +5,7 @@
 </div>
 
 > [!NOTE]
-> **Beta Release (`v0.6.4-beta`)**: Core exam flows, Moodle `.seb` reconfiguration, SEB Server, Screen Proctoring, and kernel-level anti-cheat lockdown are implemented and tested, while broader real-world exam scenarios across Linux distributions are still being validated. Please report any issues you encounter.
+> **Stable Release (`v0.6.5`)**: Full SEB exam flows, Moodle `.seb` reconfiguration, SEB Server, Screen Proctoring, Live Video Proctoring, custom frameless UI chrome, and kernel-level anti-cheat lockdown across Wayland and X11 Linux desktops. Please report any issues you encounter.
 
 ## Overview
 
@@ -26,8 +26,9 @@
 - **Native Desktop Integration (Zero External Shell Wrappers)**:
   - Rust D-Bus (`zbus`) for NetworkManager / `iwd` Wi-Fi management (including in-app Wi-Fi connection), `login1`/`elogind`/`ScreenSaver` power inhibition, and Secret Service.
   - Native PulseAudio/PipeWire Unix socket for audio volume/mute, kernel `sysfs` battery monitoring, and `x11rb` XKB/window controls.
-- **SEB Server & Window-Only Screen Proctoring**:
+- **SEB Server, Privacy-First Mode & Window-Only Screen Proctoring**:
   - Non-blocking SEB Server ping/instruction loop (`SEB_QUIT`, `SEB_FORCE_LOCK_SCREEN`, `SEB_PROCTORING`, raise/lower hand, log reporting).
+  - `--privacy-first` masks OS name, `User-Agent`, `window.SafeExamBrowser.version`, and JS `navigator.platform` as official Windows SEB (`Windows 10`, `DESKTOP-XXXXXXX`, `SEB/3.10.2`), with optional `--hostname <NAME>` override.
   - Window-only Screen Proctoring via Cairo surface capture (never full OS screen), inactive unless explicitly enabled by config or SEB Server.
 
 ## Installation
@@ -36,11 +37,11 @@ Pre-built packages for **`x86_64` (amd64)** and **`ARM64` (aarch64)** are publis
 
 - **Debian / Ubuntu (`.deb`)**:
   ```bash
-  sudo apt install ./safe-exam-browser_0.6.4_amd64.deb
+  sudo apt install ./safe-exam-browser_0.6.5_amd64.deb
   ```
 - **Fedora / RHEL (`.rpm`)**:
   ```bash
-  sudo dnf install ./safe-exam-browser-0.6.4-1.*.x86_64.rpm
+  sudo dnf install ./safe-exam-browser-0.6.5-1.*.x86_64.rpm
   ```
 - **Arch Linux (`PKGBUILD`)**:
   ```bash
@@ -48,8 +49,8 @@ Pre-built packages for **`x86_64` (amd64)** and **`ARM64` (aarch64)** are publis
   ```
 - **Universal Linux Tarball (`.tar.gz`)**:
   ```bash
-  tar -xzf safe-exam-browser-0.6.4-linux-x86_64.tar.gz
-  cd safe-exam-browser-0.6.4-linux-x86_64
+  tar -xzf safe-exam-browser-0.6.5-linux-x86_64.tar.gz
+  cd safe-exam-browser-0.6.5-linux-x86_64
   sudo ./install.sh
   ```
 
