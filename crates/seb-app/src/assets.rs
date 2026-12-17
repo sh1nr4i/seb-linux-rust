@@ -33,7 +33,7 @@ pub const BLOCKED_PAGE_HTML: &str = r#"<!DOCTYPE html>
   <div style="display: table-cell; vertical-align: middle">
     <p style="font-weight: bold">Access to this resource is not allowed according to the current SEB configuration.</p>
     <p style="color: #696969; font-size: 13px;">%%URL%%</p>
-    <button onclick="window.history.back()" style="cursor: pointer; padding: 6px 14px;">&#x2B60; Back</button>
+    <a href="seb-internal://back" style="display: inline-block; text-decoration: none; color: black; background-color: #f0f0f0; border: 1px solid #b0b0b0; border-radius: 3px; cursor: pointer; padding: 6px 16px; font-size: 13px;">&#x2B60; Back</a>
   </div>
 </body>
 </html>"#;
@@ -56,7 +56,23 @@ pub const TLS_ERROR_HTML: &str = r#"<!DOCTYPE html>
   <div style="display: table-cell; vertical-align: middle">
     <p style="font-weight: bold">SSL/TLS certificate verification failed for this resource.</p>
     <p style="color: #696969; font-size: 13px;">%%URL%%</p>
-    <button onclick="window.history.back()" style="cursor: pointer; padding: 6px 14px;">&#x2B60; Back</button>
+    <a href="seb-internal://back" style="display: inline-block; text-decoration: none; color: black; background-color: #f0f0f0; border: 1px solid #b0b0b0; border-radius: 3px; cursor: pointer; padding: 6px 16px; font-size: 13px;">&#x2B60; Back</a>
+  </div>
+</body>
+</html>"#;
+
+pub const LOAD_ERROR_HTML: &str = r#"<!DOCTYPE html>
+<html style="height: 100%; width: 100%">
+<head><meta charset="utf-8" /><title>%%TITLE%%</title></head>
+<body style="background-color: lightgray; display: table; font-family: sans-serif; height: 98%; text-align: center; width: 99%; color: black;">
+  <div style="display: table-cell; vertical-align: middle">
+    <p style="font-weight: bold">%%HEADING%%</p>
+    <p style="color: #696969; font-size: 13px;">%%URL%%</p>
+    <p style="color: #696969; font-size: 12px;">%%REASON%%</p>
+    <div style="margin-top: 10px;">
+      <a href="seb-internal://back" style="display: inline-block; text-decoration: none; color: black; background-color: #f0f0f0; border: 1px solid #b0b0b0; border-radius: 3px; cursor: pointer; padding: 6px 16px; font-size: 13px; margin: 0 4px;">&#x2B60; %%BACK%%</a>
+      <a href="seb-internal://retry" style="display: inline-block; text-decoration: none; color: black; background-color: #f0f0f0; border: 1px solid #b0b0b0; border-radius: 3px; cursor: pointer; padding: 6px 16px; font-size: 13px; margin: 0 4px;">&#x21BB; %%RETRY%%</a>
+    </div>
   </div>
 </body>
 </html>"#;
@@ -682,5 +698,35 @@ pub fn external_app_icon_svg() -> &'static [u8] {
     br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
   <rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="black" stroke-width="1.8"/>
   <line x1="3" y1="8.5" x2="21" y2="8.5" stroke="black" stroke-width="1.5"/>
+</svg>"##
+}
+
+pub fn download_icon_svg() -> &'static [u8] {
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <line x1="12" y1="4" x2="12" y2="15" stroke="black" stroke-width="2" stroke-linecap="round"/>
+  <polyline points="7.5,11 12,15.8 16.5,11" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M5 17.5 V19.5 H19 V17.5" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"##
+}
+
+pub fn menu_icon_svg() -> &'static [u8] {
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <line x1="4.5" y1="7" x2="19.5" y2="7" stroke="black" stroke-width="2" stroke-linecap="round"/>
+  <line x1="4.5" y1="12" x2="19.5" y2="12" stroke="black" stroke-width="2" stroke-linecap="round"/>
+  <line x1="4.5" y1="17" x2="19.5" y2="17" stroke="black" stroke-width="2" stroke-linecap="round"/>
+</svg>"##
+}
+
+pub fn devtools_icon_svg() -> &'static [u8] {
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path d="M14.7 6.3a4 4 0 0 0-5.4 5.4l-5 5a1.5 1.5 0 0 0 2.1 2.1l5-5a4 4 0 0 0 5.4-5.4l-2.3 2.3-2.1-2.1z" fill="none" stroke="black" stroke-width="1.7" stroke-linejoin="round"/>
+</svg>"##
+}
+
+pub fn zoom_out_icon_svg() -> &'static [u8] {
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <circle cx="10" cy="10" r="6" fill="none" stroke="black" stroke-width="1.8"/>
+  <line x1="14.5" y1="14.5" x2="20" y2="20" stroke="black" stroke-width="1.8" stroke-linecap="round"/>
+  <line x1="7" y1="10" x2="13" y2="10" stroke="black" stroke-width="1.5"/>
 </svg>"##
 }

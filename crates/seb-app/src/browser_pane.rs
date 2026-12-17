@@ -1,26 +1,30 @@
 use crate::assets;
 use crate::clipboard::IsolatedClipboard;
 use crate::dialogs;
+use crate::i18n::{self, TextKey};
+use gio::prelude::TlsCertificateExt;
 use gtk::prelude::*;
 use seb_config::settings::{
     AppSettings, ClipboardPolicy, PopupPolicy, ProxyPolicy, ProxyProtocol, UrlPolicy,
-    WindowPosition, WindowSettings, SEB_APPLICATION_VERSION,
+    WindowPosition, WindowSettings, ZoomMode, SEB_APPLICATION_VERSION, SEB_COMPATIBILITY_VERSION,
 };
 use seb_config::{calculate_browser_exam_key_hash, calculate_configuration_key_hash};
 use seb_filter::{is_configuration_resource, FilterDecision, RequestFilter, ResourceType};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use url::Url;
 use webkit2gtk::{
-    AuthenticationRequestExt, Credential, CredentialPersistence, DeviceInfoPermissionRequest,
-    FileChooserRequestExt, FindControllerExt, NavigationPolicyDecisionExt, PermissionRequestExt,
-    PolicyDecisionExt, PolicyDecisionType, PrintOperation, PrintOperationExt,
+    AuthenticationRequestExt, BackForwardListExt, BackForwardListItemExt, ColorChooserRequestExt,
+    Credential, CredentialPersistence, DeviceInfoPermissionRequest, FileChooserRequestExt,
+    FindControllerExt, HitTestResultExt, NavigationPolicyDecisionExt, OptionMenuExt,
+    PermissionRequestExt, PolicyDecisionExt, PolicyDecisionType, PrintOperation, PrintOperationExt,
     ResponsePolicyDecisionExt, ScriptDialogType, SettingsExt, URIRequestExt, URIResponseExt,
     UserContentInjectedFrames, UserContentManager, UserContentManagerExt,
     UserMediaPermissionRequest, UserMediaPermissionRequestExt, UserScript,
-    UserScriptInjectionTime, WebContext, WebInspectorExt, WebProcessTerminationReason, WebView,
-    WebViewExt,
+    UserScriptInjectionTime, WebContext, WebContextExt, WebInspectorExt,
+    WebProcessTerminationReason, WebView, WebViewExt,
 };
 
 pub const TITLE_BAR_HEIGHT: i32 = 26;
@@ -56,6 +60,31 @@ pub struct PaneRect {
     pub h: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadItemStatus {
+    InProgress,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadItemUpdate {
+    pub id: u64,
+    pub filename: String,
+    pub fraction: f64,
+    pub status: DownloadItemStatus,
+    pub path: Option<PathBuf>,
+}
+
+struct DownloadRowWidgets {
+    progress: gtk::ProgressBar,
+    status_label: gtk::Label,
+    cancel_btn: gtk::Button,
+    open_btn: gtk::Button,
+    path: Rc<RefCell<Option<PathBuf>>>,
+}
+
 #[derive(Debug, Clone)]
 pub enum PaneAction {
     Focus(u64),
@@ -71,7 +100,49 @@ pub enum PaneAction {
     LmsUserIdentifierDetected(String),
     PageLoaded { url: String },
     OpenPdfInline { pane_id: u64, url: String },
+    CancelDownload(u64),
+    OpenDownloadedFile(PathBuf),
     Log(String),
+}
+
+pub fn resolve_titlebar_text(
+    url_policy: UrlPolicy,
+    url: &str,
+    page_title: &str,
+    has_explicit_title: bool,
+    suffix: &str,
+) -> String {
+    let base = match url_policy {
+        UrlPolicy::Always => {
+            if !url.trim().is_empty() {
+                url.trim()
+            } else {
+                "Safe Exam Browser"
+            }
+        }
+        UrlPolicy::BeforeTitle => {
+            if has_explicit_title && !page_title.trim().is_empty() {
+                page_title.trim()
+            } else if !url.trim().is_empty() {
+                url.trim()
+            } else {
+                "Safe Exam Browser"
+            }
+        }
+        UrlPolicy::Never | UrlPolicy::LoadError => {
+            if !page_title.trim().is_empty() {
+                page_title.trim()
+            } else {
+                "Safe Exam Browser"
+            }
+        }
+    };
+    let sfx = suffix.trim();
+    if sfx.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} - {sfx}")
+    }
 }
 
 pub struct BrowserPane {
@@ -79,16 +150,24 @@ pub struct BrowserPane {
     pub is_main: bool,
     pub root: gtk::EventBox,
     overlay: gtk::Overlay,
+    web_overlay: gtk::Overlay,
+    active_web_popup: RefCell<Option<(gtk::EventBox, Option<Box<dyn Fn()>>)>>,
     frame_box: gtk::Box,
     title_event_box: gtk::EventBox,
+    title_icon: gtk::Image,
+    title_label: gtk::Label,
     pub web_view: WebView,
     max_btn: gtk::Button,
     back_btn: Option<gtk::Button>,
     fwd_btn: Option<gtk::Button>,
     url_entry: Option<gtk::Entry>,
-    toolbar_title_label: Option<gtk::Label>,
+    downloads_btn: Option<gtk::Button>,
+    downloads_overlay: gtk::EventBox,
+    downloads_list_box: gtk::Box,
+    downloads_empty_label: gtk::Label,
+    download_rows: RefCell<HashMap<u64, DownloadRowWidgets>>,
+    menu_overlay: gtk::EventBox,
     zoom_pct_label: RefCell<Option<gtk::Button>>,
-    zoom_overlay: gtk::EventBox,
     find_overlay: gtk::EventBox,
     find_entry: gtk::Entry,
     resize_strips: [gtk::EventBox; 4],
@@ -98,19 +177,32 @@ pub struct BrowserPane {
     floating_proctoring: Cell<bool>,
     pub restored_rect: RefCell<PaneRect>,
     pub current_rect: RefCell<PaneRect>,
+    pending_initial_layout: Cell<bool>,
     last_requested_size: Cell<(i32, i32)>,
     pub current_title: RefCell<String>,
     pub current_url: RefCell<String>,
+    last_good_url: RefCell<Option<String>>,
+    last_failed_url: RefCell<Option<String>>,
+    showing_error_page: Cell<bool>,
+    pending_error_page_load: Cell<bool>,
+    has_explicit_title: Cell<bool>,
+    last_favicon_host: RefCell<String>,
     current_favicon: RefCell<Option<gdk_pixbuf::Pixbuf>>,
     zoom_percent: Cell<i32>,
     reload_confirm_active: Cell<bool>,
     last_preview: RefCell<Option<gdk_pixbuf::Pixbuf>>,
     window_settings: WindowSettings,
+    title_suffix: String,
+    open_downloads: bool,
+    on_action: Rc<dyn Fn(PaneAction)>,
     home_url_target: String,
     home_requires_password: bool,
     home_password_hash: String,
     home_message: String,
     allow_print: bool,
+    upload_base_dir: PathBuf,
+    allow_custom_down_upload_location: bool,
+    show_file_system_element_path: bool,
 }
 
 impl BrowserPane {
@@ -129,6 +221,7 @@ impl BrowserPane {
         home_url_target: String,
         upload_base_dir: PathBuf,
         clipboard: Rc<IsolatedClipboard>,
+        privacy_first: bool,
         initial_url: &str,
         on_action: Rc<dyn Fn(PaneAction)>,
     ) -> Rc<Self> {
@@ -142,9 +235,9 @@ impl BrowserPane {
         overlay.add(&frame_box);
 
         // =====================================================================
-        // 1. Custom 26px Title Bar (AGENTS.md + browser_window.cpp parity):
-        //    Fixed "Safe Exam Browser" text, 3 buttons 34x26px:
-        //    Minimize (−), Maximize/Restore (1-box/2-box), Close (×, disabled on main)
+        // 1. Custom 26px Title Bar (Official SEB BrowserWindow.xaml.cs parity):
+        //    Top-left: Website Favicon (fallback SEB icon) + Website Title
+        //    Right: 3 buttons 34x26px: Minimize (−), Maximize/Restore, Close (×)
         // =====================================================================
         let title_event_box = gtk::EventBox::new();
         title_event_box.set_size_request(-1, TITLE_BAR_HEIGHT);
@@ -160,11 +253,18 @@ impl BrowserPane {
         title_row.style_context().add_class("seb-titlebar");
         title_row.set_size_request(-1, TITLE_BAR_HEIGHT);
 
-        let icon_img = assets::image_from_bytes(assets::ICON_SEB_PNG, 15, 15);
-        icon_img.set_margin_end(6);
-        title_row.pack_start(&icon_img, false, false, 0);
+        let title_icon = assets::image_from_bytes(assets::ICON_SEB_PNG, 15, 15);
+        title_icon.set_margin_end(6);
+        title_row.pack_start(&title_icon, false, false, 0);
 
-        let title_label = gtk::Label::new(Some("Safe Exam Browser"));
+        let initial_title = resolve_titlebar_text(
+            window_settings.url_policy,
+            initial_url,
+            i18n::tr(TextKey::AppTitle),
+            false,
+            &settings.browser.window_title_suffix,
+        );
+        let title_label = gtk::Label::new(Some(&initial_title));
         title_label.set_xalign(0.0);
         title_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         title_row.pack_start(&title_label, true, true, 0);
@@ -181,9 +281,9 @@ impl BrowserPane {
         )));
         if is_main {
             close_btn.set_sensitive(false);
-            close_btn.set_tooltip_text(Some("Main window cannot be closed"));
+            close_btn.set_tooltip_text(Some(i18n::tr(TextKey::MainWindowCannotCloseTooltip)));
         } else {
-            close_btn.set_tooltip_text(Some("Close Window"));
+            close_btn.set_tooltip_text(Some(i18n::tr(TextKey::CloseWindowTooltip)));
         }
         title_row.pack_end(&close_btn, false, false, 0);
 
@@ -192,7 +292,11 @@ impl BrowserPane {
         max_btn.style_context().add_class("seb-title-btn");
         max_btn.set_can_focus(false);
         max_btn.set_size_request(34, TITLE_BAR_HEIGHT);
-        max_btn.set_tooltip_text(Some(if is_main { "Restore" } else { "Maximize" }));
+        max_btn.set_tooltip_text(Some(if is_main {
+            i18n::tr(TextKey::RestoreTooltip)
+        } else {
+            i18n::tr(TextKey::MaximizeTooltip)
+        }));
         max_btn.set_image(Some(&assets::image_from_bytes(
             if is_main {
                 assets::restore_icon_svg()
@@ -208,35 +312,42 @@ impl BrowserPane {
         min_btn.style_context().add_class("seb-title-btn");
         min_btn.set_can_focus(false);
         min_btn.set_size_request(34, TITLE_BAR_HEIGHT);
-        min_btn.set_tooltip_text(Some("Minimize"));
+        min_btn.set_tooltip_text(Some(i18n::tr(TextKey::MinimizeTooltip)));
         min_btn.set_image(Some(&assets::image_from_bytes(
             assets::minimize_icon_svg(),
             13,
             13,
         )));
+        if !window_settings.allow_minimize {
+            min_btn.set_sensitive(false);
+        }
         title_row.pack_end(&min_btn, false, false, 0);
 
         title_event_box.add(&title_row);
         frame_box.pack_start(&title_event_box, false, false, 0);
 
         // =====================================================================
-        // 2. Top Browser Toolbar (40px height, 22x22 icons, C++ visibility rule:
-        //    show_toolbar || allow_address_bar || show_home_button || url_policy == Always;
-        //    NO divider between title bar and toolbar when visible!)
+        // 2. Top Browser Toolbar (40px height, 22x22 icons, Official SEB parity):
+        //    Left: Home, Back, Forward, Reload
+        //    Middle: Editable UrlTextBox (only if allow_address_bar), else empty spacer!
+        //    Right (Opsi 2A): Downloads button (↓, hidden until download) + Menu button (☰)
+        //    NO website title next to Reload! NO divider between title bar and toolbar!
         // =====================================================================
-        let show_bar = window_settings.show_toolbar
+        let allow_any_zoom = settings.browser.allow_page_zoom || settings.browser.allow_text_zoom;
+        let show_menu_btn = allow_any_zoom
+            || settings.browser.allow_find
+            || window_settings.allow_developer_console;
+        let show_bar = (window_settings.show_toolbar && !settings.browser.hide_toolbar)
             || window_settings.allow_address_bar
-            || window_settings.show_home_button
-            || window_settings.url_policy == UrlPolicy::Always;
+            || window_settings.show_home_button;
 
         let mut url_entry_opt = None;
-        let mut toolbar_title_opt = None;
         let back_btn_opt;
         let fwd_btn_opt;
         let reload_btn_opt;
         let home_btn_opt;
-        let zoom_btn_opt;
-        let find_btn_opt;
+        let downloads_btn_opt;
+        let menu_btn_opt;
 
         if show_bar {
             let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -253,8 +364,16 @@ impl BrowserPane {
                 b
             };
 
+            if window_settings.show_home_button && !home_url_target.trim().is_empty() {
+                let b = mk_btn(assets::ICON_HOME_SVG, i18n::tr(TextKey::HomeTooltip));
+                toolbar.pack_start(&b, false, false, 0);
+                home_btn_opt = Some(b);
+            } else {
+                home_btn_opt = None;
+            }
+
             if window_settings.allow_backward_navigation {
-                let b = mk_btn(assets::ICON_BACK_SVG, "Back (Alt+Left)");
+                let b = mk_btn(assets::ICON_BACK_SVG, i18n::tr(TextKey::BackTooltip));
                 b.set_sensitive(false);
                 toolbar.pack_start(&b, false, false, 0);
                 back_btn_opt = Some(b);
@@ -263,7 +382,7 @@ impl BrowserPane {
             }
 
             if window_settings.allow_forward_navigation {
-                let b = mk_btn(assets::ICON_FORWARD_SVG, "Forward (Alt+Right)");
+                let b = mk_btn(assets::ICON_FORWARD_SVG, i18n::tr(TextKey::ForwardTooltip));
                 b.set_sensitive(false);
                 toolbar.pack_start(&b, false, false, 0);
                 fwd_btn_opt = Some(b);
@@ -272,61 +391,41 @@ impl BrowserPane {
             }
 
             if window_settings.allow_reloading && window_settings.show_reload_button {
-                let b = mk_btn(assets::ICON_RELOAD_SVG, "Reload (F5)");
+                let b = mk_btn(assets::ICON_RELOAD_SVG, i18n::tr(TextKey::ReloadTooltip));
                 toolbar.pack_start(&b, false, false, 0);
                 reload_btn_opt = Some(b);
             } else {
                 reload_btn_opt = None;
             }
 
-            if window_settings.show_home_button && !home_url_target.trim().is_empty() {
-                let b = mk_btn(assets::ICON_HOME_SVG, "Home / Restart Exam (Alt+Home)");
-                toolbar.pack_start(&b, false, false, 0);
-                home_btn_opt = Some(b);
-            } else {
-                home_btn_opt = None;
-            }
-
             if window_settings.allow_address_bar {
                 let entry = gtk::Entry::new();
                 entry.style_context().add_class("seb-url-entry");
-                entry.set_placeholder_text(Some("Enter URL..."));
-                entry.set_valign(gtk::Align::Center);
-                toolbar.pack_start(&entry, true, true, 6);
-                url_entry_opt = Some(entry);
-            } else if window_settings.url_policy == UrlPolicy::Always {
-                let entry = gtk::Entry::new();
-                entry.style_context().add_class("seb-url-entry");
-                entry.style_context().add_class("readonly");
-                entry.set_editable(false);
-                entry.set_can_focus(false);
+                entry.set_placeholder_text(Some(i18n::tr(TextKey::AddressPlaceholder)));
                 entry.set_text(initial_url);
                 entry.set_valign(gtk::Align::Center);
                 toolbar.pack_start(&entry, true, true, 6);
                 url_entry_opt = Some(entry);
             } else {
-                let lbl = gtk::Label::new(Some("Safe Exam Browser"));
-                lbl.style_context().add_class("seb-toolbar-title");
-                lbl.set_xalign(0.0);
-                lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                toolbar.pack_start(&lbl, true, true, 8);
-                toolbar_title_opt = Some(lbl);
+                // Flexible spacer matching official SEB BrowserWindow.xaml (UrlTextBox Visibility.Hidden)
+                let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                toolbar.pack_start(&spacer, true, true, 0);
             }
 
-            if settings.browser.allow_page_zoom {
-                let zb = mk_btn(assets::zoom_icon_svg(), "Page Zoom");
-                toolbar.pack_start(&zb, false, false, 0);
-                zoom_btn_opt = Some(zb);
-            } else {
-                zoom_btn_opt = None;
-            }
+            // Downloads button (hidden until a regular download begins)
+            let dl_btn = mk_btn(assets::download_icon_svg(), i18n::tr(TextKey::DownloadsTooltip));
+            dl_btn.set_no_show_all(true);
+            dl_btn.hide();
+            toolbar.pack_start(&dl_btn, false, false, 0);
+            downloads_btn_opt = Some(dl_btn);
 
-            if settings.browser.allow_find {
-                let fb = mk_btn(assets::search_icon_svg(), "Find in Page (Ctrl+F)");
-                toolbar.pack_start(&fb, false, false, 0);
-                find_btn_opt = Some(fb);
+            // Hamburger Menu button (Zoom, Find in Page, Developer Console)
+            if show_menu_btn {
+                let mb = mk_btn(assets::menu_icon_svg(), i18n::tr(TextKey::MenuTooltip));
+                toolbar.pack_start(&mb, false, false, 0);
+                menu_btn_opt = Some(mb);
             } else {
-                find_btn_opt = None;
+                menu_btn_opt = None;
             }
 
             frame_box.pack_start(&toolbar, false, false, 0);
@@ -335,8 +434,8 @@ impl BrowserPane {
             fwd_btn_opt = None;
             reload_btn_opt = None;
             home_btn_opt = None;
-            zoom_btn_opt = None;
-            find_btn_opt = None;
+            downloads_btn_opt = None;
+            menu_btn_opt = None;
         }
 
         // Single hairline divider below title bar + optional toolbar
@@ -346,6 +445,7 @@ impl BrowserPane {
         frame_box.pack_start(&divider, false, false, 0);
 
         let block_middle_entry = |entry: &gtk::Entry| {
+            dialogs::disable_native_popup_menu(entry);
             if !settings.mouse.allow_middle_button
                 || settings.security.clipboard_policy != ClipboardPolicy::Allow
             {
@@ -362,8 +462,7 @@ impl BrowserPane {
             block_middle_entry(e);
         }
 
-        // Floating Find & Zoom overlay cards matching C++ `BrowserWindow::toggleFindPopup` /
-        // `toggleZoomPopup` (pure sharp rectangular #f0f0f0 cards with 1px gray border, zero GTK arrow tips!).
+        // Floating Find bar overlay card (sharp #f0f0f0 card with 1px gray border)
         let find_overlay = gtk::EventBox::new();
         find_overlay.set_visible_window(false);
         find_overlay.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
@@ -373,7 +472,7 @@ impl BrowserPane {
         find_row.style_context().add_class("seb-find-popup");
         let find_entry = gtk::Entry::new();
         find_entry.style_context().add_class("seb-url-entry");
-        find_entry.set_placeholder_text(Some("Find"));
+        find_entry.set_placeholder_text(Some(i18n::tr(TextKey::FindPlaceholder)));
         find_entry.set_size_request(210, 30);
         find_entry.set_valign(gtk::Align::Center);
         block_middle_entry(&find_entry);
@@ -381,15 +480,15 @@ impl BrowserPane {
         find_prev.style_context().add_class("seb-chrome-btn");
         find_prev.set_can_focus(false);
         find_prev.set_size_request(28, 30);
-        find_prev.set_tooltip_text(Some("Previous match"));
+        find_prev.set_tooltip_text(Some(i18n::tr(TextKey::FindPrevTooltip)));
         let find_next = gtk::Button::with_label("▼");
         find_next.style_context().add_class("seb-chrome-btn");
         find_next.set_can_focus(false);
         find_next.set_size_request(28, 30);
-        find_next.set_tooltip_text(Some("Next match"));
+        find_next.set_tooltip_text(Some(i18n::tr(TextKey::FindNextTooltip)));
         let find_case = gtk::CheckButton::with_label("Aa");
         find_case.set_can_focus(false);
-        find_case.set_tooltip_text(Some("Match case (Case Sensitive)"));
+        find_case.set_tooltip_text(Some(i18n::tr(TextKey::FindCaseTooltip)));
         let find_close = gtk::Button::with_label("×");
         find_close.style_context().add_class("seb-chrome-btn");
         find_close.set_can_focus(false);
@@ -404,49 +503,137 @@ impl BrowserPane {
         find_overlay.set_no_show_all(true);
         find_overlay.hide();
 
-        let zoom_overlay = gtk::EventBox::new();
-        zoom_overlay.set_visible_window(false);
-        zoom_overlay.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
-        let zoom_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        zoom_row.style_context().add_class("seb-popup");
-        zoom_row.style_context().add_class("seb-frame-popup");
-        let zoom_minus = gtk::Button::with_label("−");
+        // Floating Browser Menu Popup (Official SEB BrowserWindow.xaml Opsi 2A: Zoom + Find + DevTools)
+        let menu_overlay = gtk::EventBox::new();
+        menu_overlay.set_visible_window(false);
+        menu_overlay.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
+        let menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        menu_box.style_context().add_class("seb-popup");
+        menu_box.style_context().add_class("seb-frame-popup");
+        menu_box.style_context().add_class("seb-menu-popup");
+
+        let zoom_minus = gtk::Button::new();
         zoom_minus.style_context().add_class("seb-chrome-btn");
         zoom_minus.set_can_focus(false);
-        zoom_minus.set_size_request(34, 32);
+        zoom_minus.set_size_request(32, 30);
+        zoom_minus.set_image(Some(&assets::image_from_bytes(assets::zoom_out_icon_svg(), 16, 16)));
         let zoom_pct_btn = gtk::Button::with_label("100%");
         zoom_pct_btn.style_context().add_class("seb-chrome-btn");
         zoom_pct_btn.set_can_focus(false);
-        zoom_pct_btn.set_size_request(62, 32);
-        zoom_pct_btn.set_tooltip_text(Some("Reset Zoom (100%)"));
-        let zoom_plus = gtk::Button::with_label("+");
+        zoom_pct_btn.set_size_request(56, 30);
+        zoom_pct_btn.set_tooltip_text(Some(i18n::tr(TextKey::MenuResetZoomTooltip)));
+        let zoom_plus = gtk::Button::new();
         zoom_plus.style_context().add_class("seb-chrome-btn");
         zoom_plus.set_can_focus(false);
-        zoom_plus.set_size_request(34, 32);
-        zoom_row.pack_start(&zoom_minus, false, false, 0);
-        zoom_row.pack_start(&zoom_pct_btn, false, false, 0);
-        zoom_row.pack_start(&zoom_plus, false, false, 0);
-        zoom_overlay.add(&zoom_row);
-        zoom_overlay.show_all();
-        zoom_overlay.set_no_show_all(true);
-        zoom_overlay.hide();
+        zoom_plus.set_size_request(32, 30);
+        zoom_plus.set_image(Some(&assets::image_from_bytes(assets::zoom_icon_svg(), 16, 16)));
+
+        if allow_any_zoom {
+            let zrow = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            zrow.style_context().add_class("seb-menu-row");
+            let zlbl = gtk::Label::new(Some(if settings.browser.zoom_mode == ZoomMode::Text {
+                i18n::tr(TextKey::MenuTextZoom)
+            } else {
+                i18n::tr(TextKey::MenuPageZoom)
+            }));
+            zlbl.set_xalign(0.0);
+            zrow.pack_start(&zlbl, true, true, 6);
+            zrow.pack_start(&zoom_minus, false, false, 0);
+            zrow.pack_start(&zoom_pct_btn, false, false, 0);
+            zrow.pack_start(&zoom_plus, false, false, 0);
+            menu_box.pack_start(&zrow, false, false, 0);
+        }
+
+        let menu_find_btn = if settings.browser.allow_find {
+            let frow = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            frow.style_context().add_class("seb-menu-row");
+            let flbl = gtk::Label::new(Some(i18n::tr(TextKey::MenuFindInPage)));
+            flbl.set_xalign(0.0);
+            let fbtn = gtk::Button::new();
+            fbtn.style_context().add_class("seb-chrome-btn");
+            fbtn.set_can_focus(false);
+            fbtn.set_size_request(34, 30);
+            fbtn.set_image(Some(&assets::image_from_bytes(assets::search_icon_svg(), 16, 16)));
+            frow.pack_start(&flbl, true, true, 6);
+            frow.pack_start(&fbtn, false, false, 0);
+            menu_box.pack_start(&frow, false, false, 0);
+            Some(fbtn)
+        } else {
+            None
+        };
+
+        let menu_dev_btn = if window_settings.allow_developer_console {
+            let drow = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            drow.style_context().add_class("seb-menu-row");
+            let dlbl = gtk::Label::new(Some(i18n::tr(TextKey::MenuDeveloperConsole)));
+            dlbl.set_xalign(0.0);
+            let dbtn = gtk::Button::new();
+            dbtn.style_context().add_class("seb-chrome-btn");
+            dbtn.set_can_focus(false);
+            dbtn.set_size_request(34, 30);
+            dbtn.set_image(Some(&assets::image_from_bytes(assets::devtools_icon_svg(), 16, 16)));
+            drow.pack_start(&dlbl, true, true, 6);
+            drow.pack_start(&dbtn, false, false, 0);
+            menu_box.pack_start(&drow, false, false, 0);
+            Some(dbtn)
+        } else {
+            None
+        };
+
+        menu_overlay.add(&menu_box);
+        menu_overlay.show_all();
+        menu_overlay.set_no_show_all(true);
+        menu_overlay.hide();
+
+        // Floating Downloads Popup (Official SEB BrowserWindow.xaml DownloadsPopup)
+        let downloads_overlay = gtk::EventBox::new();
+        downloads_overlay.set_visible_window(false);
+        downloads_overlay.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
+        let downloads_card = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        downloads_card.style_context().add_class("seb-popup");
+        downloads_card.style_context().add_class("seb-frame-popup");
+        downloads_card.style_context().add_class("seb-download-popup");
+        let downloads_list_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let downloads_empty_label = gtk::Label::new(Some(i18n::tr(TextKey::DownloadsEmpty)));
+        downloads_empty_label.style_context().add_class("seb-download-status");
+        downloads_empty_label.set_xalign(0.0);
+        downloads_card.pack_start(&downloads_empty_label, false, false, 2);
+        downloads_card.pack_start(&downloads_list_box, false, false, 0);
+        downloads_overlay.add(&downloads_card);
+        downloads_overlay.show_all();
+        downloads_overlay.set_no_show_all(true);
+        downloads_overlay.hide();
 
         // =====================================================================
         // 3. WebKitGTK 4.1 WebView + AllFrames JS API + Clipboard + PageZoom
         // =====================================================================
         let ucm = UserContentManager::new();
+        let url_salt_init = settings.browser.browser_url_salt;
         let init_bek = if !browser_exam_key.is_empty() {
-            calculate_browser_exam_key_hash(&browser_exam_key, initial_url)
+            if url_salt_init {
+                calculate_browser_exam_key_hash(&browser_exam_key, initial_url)
+            } else {
+                browser_exam_key.clone()
+            }
         } else {
             String::new()
         };
         let init_ck = if !config_key.is_empty() {
-            calculate_configuration_key_hash(&config_key, initial_url)
+            if url_salt_init {
+                calculate_configuration_key_hash(&config_key, initial_url)
+            } else {
+                config_key.clone()
+            }
         } else {
             String::new()
         };
+        let js_seb_version = if privacy_first {
+            format!("SEB_Win_{SEB_COMPATIBILITY_VERSION}")
+        } else {
+            format!("SEB_Linux_{SEB_APPLICATION_VERSION}")
+        };
         let api_js = assets::SEB_API_JS_TEMPLATE
-            .replace("%%SEB_VERSION%%", &format!("SEB_Linux_{SEB_APPLICATION_VERSION}"))
+            .replace("%%SEB_VERSION%%", &js_seb_version)
             .replace("%%INITIAL_BEK%%", &init_bek)
             .replace("%%INITIAL_CK%%", &init_ck);
 
@@ -458,10 +645,33 @@ impl BrowserPane {
             &[],
             &[],
         ));
+
+        // Under --privacy-first, mask JS navigator OS properties to match official Windows SEB
+        if privacy_first {
+            let win_app_ver = user_agent
+                .strip_prefix("Mozilla/")
+                .unwrap_or("5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 SEB/3.10.2")
+                .replace('\\', "\\\\")
+                .replace('\'', "\\'");
+            let spoof_js = format!(
+                "(function(){{\
+                  try {{ Object.defineProperty(Navigator.prototype, 'platform', {{ get: function(){{ return 'Win32'; }}, configurable: true }}); }} catch(e){{}}\
+                  try {{ Object.defineProperty(Navigator.prototype, 'oscpu', {{ get: function(){{ return undefined; }}, configurable: true }}); }} catch(e){{}}\
+                  try {{ Object.defineProperty(Navigator.prototype, 'appVersion', {{ get: function(){{ return '{win_app_ver}'; }}, configurable: true }}); }} catch(e){{}}\
+                }})();"
+            );
+            ucm.add_script(&UserScript::new(
+                &spoof_js,
+                UserContentInjectedFrames::AllFrames,
+                UserScriptInjectionTime::Start,
+                &[],
+                &[],
+            ));
+        }
         ucm.register_script_message_handler("sebSecurity");
 
-        // Wheel/pinch zoom blocker when !allow_page_zoom
-        if !settings.browser.allow_page_zoom {
+        // Wheel/pinch zoom blocker when neither page zoom nor text zoom is allowed
+        if !allow_any_zoom {
             ucm.add_script(&UserScript::new(
                 assets::PAGE_ZOOM_BLOCK_JS,
                 UserContentInjectedFrames::AllFrames,
@@ -522,10 +732,15 @@ impl BrowserPane {
                 wk_settings.set_user_agent(Some(&user_agent));
             }
             wk_settings.set_enable_developer_extras(window_settings.allow_developer_console);
+            let effective_script_popup = settings
+                .browser
+                .script_popup_policy
+                .unwrap_or(settings.browser.popup_policy);
             wk_settings.set_javascript_can_open_windows_automatically(
-                settings.browser.popup_policy != PopupPolicy::Block,
+                !settings.browser.block_popup_windows && effective_script_popup != PopupPolicy::Block,
             );
-            wk_settings.set_enable_javascript(true);
+            wk_settings.set_enable_javascript(settings.browser.enable_javascript);
+            wk_settings.set_zoom_text_only(settings.browser.zoom_mode == ZoomMode::Text);
             wk_settings.set_allow_file_access_from_file_urls(false);
             wk_settings.set_allow_universal_access_from_file_urls(false);
             wk_settings.set_javascript_can_access_clipboard(
@@ -535,6 +750,7 @@ impl BrowserPane {
                 || settings.browser.media_capture_microphone;
             wk_settings.set_enable_media_stream(allow_any_media);
             wk_settings.set_enable_webrtc(allow_any_media);
+            wk_settings.set_media_playback_allows_inline(true);
             wk_settings.set_media_playback_requires_user_gesture(false);
             wk_settings.set_enable_html5_database(true);
             wk_settings.set_enable_html5_local_storage(true);
@@ -545,6 +761,7 @@ impl BrowserPane {
             let wv_weak = web_view.downgrade();
             let bek = browser_exam_key.clone();
             let ck = config_key.clone();
+            let url_salt_js = settings.browser.browser_url_salt;
             ucm.connect_script_message_received(Some("sebSecurity"), move |_mgr, js_res| {
                 let Some(wv) = wv_weak.upgrade() else { return };
                 let Some(js_val) = js_res.js_value() else { return };
@@ -560,12 +777,20 @@ impl BrowserPane {
                     .or_else(|| v.get("url").and_then(|x| x.as_str()).map(|s| s.to_string()))
                     .unwrap_or_default();
                 let bek_hash = if !bek.is_empty() {
-                    calculate_browser_exam_key_hash(&bek, &url)
+                    if url_salt_js {
+                        calculate_browser_exam_key_hash(&bek, &url)
+                    } else {
+                        bek.clone()
+                    }
                 } else {
                     String::new()
                 };
                 let ck_hash = if !ck.is_empty() {
-                    calculate_configuration_key_hash(&ck, &url)
+                    if url_salt_js {
+                        calculate_configuration_key_hash(&ck, &url)
+                    } else {
+                        ck.clone()
+                    }
                 } else {
                     String::new()
                 };
@@ -659,22 +884,23 @@ impl BrowserPane {
         let strip_bottom = mk_strip(gtk::Align::Fill, gtk::Align::End, -1, RESIZE_BORDER);
         let resize_strips = [strip_left, strip_right, strip_top, strip_bottom];
 
-        overlay.add_overlay(&zoom_overlay);
+        overlay.add_overlay(&menu_overlay);
+        overlay.add_overlay(&downloads_overlay);
         overlay.add_overlay(&find_overlay);
         {
             let find_w: gtk::Widget = find_overlay.clone().upcast();
-            let zoom_w: gtk::Widget = zoom_overlay.clone().upcast();
-            let find_anchor = find_btn_opt.clone();
-            let zoom_anchor = zoom_btn_opt.clone();
+            let menu_w: gtk::Widget = menu_overlay.clone().upcast();
+            let dl_w: gtk::Widget = downloads_overlay.clone().upcast();
+            let menu_anchor = menu_btn_opt.clone();
+            let dl_anchor = downloads_btn_opt.clone();
             overlay.connect_get_child_position(move |ov, child| {
-                let target_anchor = if child == &find_w {
-                    Some(&find_anchor)
-                } else if child == &zoom_w {
-                    Some(&zoom_anchor)
+                let anchor_opt = if child == &find_w || child == &menu_w {
+                    &menu_anchor
+                } else if child == &dl_w {
+                    &dl_anchor
                 } else {
-                    None
+                    return None;
                 };
-                let anchor_opt = target_anchor?;
                 let (_, nat) = child.preferred_size();
                 let w = nat.width.max(1);
                 let h = nat.height.max(1);
@@ -701,16 +927,24 @@ impl BrowserPane {
             is_main,
             root: root.clone(),
             overlay: overlay.clone(),
+            web_overlay: web_overlay.clone(),
+            active_web_popup: RefCell::new(None),
             frame_box: frame_box.clone(),
             title_event_box: title_event_box.clone(),
+            title_icon: title_icon.clone(),
+            title_label: title_label.clone(),
             web_view: web_view.clone(),
             max_btn: max_btn.clone(),
             back_btn: back_btn_opt.clone(),
             fwd_btn: fwd_btn_opt.clone(),
             url_entry: url_entry_opt,
-            toolbar_title_label: toolbar_title_opt,
+            downloads_btn: downloads_btn_opt.clone(),
+            downloads_overlay: downloads_overlay.clone(),
+            downloads_list_box,
+            downloads_empty_label,
+            download_rows: RefCell::new(HashMap::new()),
+            menu_overlay: menu_overlay.clone(),
             zoom_pct_label: RefCell::new(Some(zoom_pct_btn.clone())),
-            zoom_overlay: zoom_overlay.clone(),
             find_overlay: find_overlay.clone(),
             find_entry: find_entry.clone(),
             resize_strips,
@@ -730,19 +964,32 @@ impl BrowserPane {
                 w: 960,
                 h: 640,
             }),
+            pending_initial_layout: Cell::new(false),
             last_requested_size: Cell::new((0, 0)),
-            current_title: RefCell::new("Safe Exam Browser".to_string()),
+            current_title: RefCell::new(i18n::tr(TextKey::AppTitle).to_string()),
             current_url: RefCell::new(initial_url.to_string()),
+            last_good_url: RefCell::new(None),
+            last_failed_url: RefCell::new(None),
+            showing_error_page: Cell::new(false),
+            pending_error_page_load: Cell::new(false),
+            has_explicit_title: Cell::new(false),
+            last_favicon_host: RefCell::new(String::new()),
             current_favicon: RefCell::new(None),
             zoom_percent: Cell::new(100),
             reload_confirm_active: Cell::new(false),
             last_preview: RefCell::new(None),
             window_settings: window_settings.clone(),
+            title_suffix: settings.browser.window_title_suffix.clone(),
+            open_downloads: settings.browser.open_downloads,
+            on_action: Rc::clone(&on_action),
             home_url_target,
             home_requires_password: settings.browser.home_navigation_requires_password,
             home_password_hash: settings.browser.home_password_hash.clone(),
             home_message: settings.browser.home_navigation_message.clone(),
             allow_print: settings.browser.allow_print,
+            upload_base_dir: upload_base_dir.clone(),
+            allow_custom_down_upload_location: settings.browser.allow_custom_down_upload_location,
+            show_file_system_element_path: settings.browser.show_file_system_element_path,
         });
 
         // Wire 8-edge interactive resize handles
@@ -750,8 +997,8 @@ impl BrowserPane {
 
         // Wire toolbar controls
         if let Some(btn) = back_btn_opt {
-            let wv = web_view.clone();
-            btn.connect_clicked(move |_| wv.go_back());
+            let p = Rc::clone(&pane);
+            btn.connect_clicked(move |_| p.go_back());
         }
         if let Some(btn) = fwd_btn_opt {
             let wv = web_view.clone();
@@ -778,9 +1025,13 @@ impl BrowserPane {
                 });
             }
         }
-        if let Some(btn) = zoom_btn_opt {
+        if let Some(btn) = downloads_btn_opt {
             let p = Rc::clone(&pane);
-            btn.connect_clicked(move |_| p.toggle_zoom_popup());
+            btn.connect_clicked(move |_| p.toggle_downloads_popup());
+        }
+        if let Some(btn) = menu_btn_opt {
+            let p = Rc::clone(&pane);
+            btn.connect_clicked(move |_| p.toggle_menu_popup());
         }
         {
             let p = Rc::clone(&pane);
@@ -794,9 +1045,19 @@ impl BrowserPane {
             let p = Rc::clone(&pane);
             zoom_plus.connect_clicked(move |_| p.adjust_zoom_steps(1));
         }
-        if let Some(btn) = find_btn_opt {
+        if let Some(btn) = menu_find_btn {
             let p = Rc::clone(&pane);
-            btn.connect_clicked(move |_| p.toggle_find_bar());
+            btn.connect_clicked(move |_| {
+                p.close_menu_popup();
+                p.toggle_find_bar();
+            });
+        }
+        if let Some(btn) = menu_dev_btn {
+            let p = Rc::clone(&pane);
+            btn.connect_clicked(move |_| {
+                p.close_menu_popup();
+                p.open_dev_tools();
+            });
         }
 
         // Find popup wiring (live search, Case Sensitive toggle, Prev/Next, Enter -> next, Esc / close -> close & clear)
@@ -899,6 +1160,8 @@ impl BrowserPane {
             let ws_press = ws.clone();
             let act_press = Rc::clone(&act);
             title_event_box.connect_button_press_event(move |_, ev| {
+                p_press.close_menu_popup();
+                p_press.close_downloads_popup();
                 if ev.button() != 1 {
                     act_press(PaneAction::Focus(id));
                     return glib::Propagation::Proceed;
@@ -1085,19 +1348,25 @@ impl BrowserPane {
             });
         }
 
-        // Title & URL change listeners + Back/Forward sensitivity sync + UrlPolicy::BeforeTitle
+        // Title & URL change listeners + Back/Forward sensitivity sync + Title Bar favicon/title updates
         {
             let p = Rc::clone(&pane);
             let act = Rc::clone(&on_action);
             web_view.connect_title_notify(move |wv| {
-                let title = wv
+                let raw_title = wv
                     .title()
                     .map(|t| t.to_string())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "Safe Exam Browser".to_string());
-                *p.current_title.borrow_mut() = title.clone();
+                    .filter(|s| !s.trim().is_empty());
+                if let Some(title) = raw_title {
+                    p.has_explicit_title.set(true);
+                    *p.current_title.borrow_mut() = title;
+                } else {
+                    p.has_explicit_title.set(false);
+                    *p.current_title.borrow_mut() = i18n::tr(TextKey::AppTitle).to_string();
+                }
                 p.sync_navigation_chrome();
-                act(PaneAction::TitleOrUrlChanged { id, title });
+                let resolved = p.title_label.text().to_string();
+                act(PaneAction::TitleOrUrlChanged { id, title: resolved });
             });
         }
         {
@@ -1105,16 +1374,25 @@ impl BrowserPane {
             let act = Rc::clone(&on_action);
             let bek = browser_exam_key.clone();
             let ck = config_key.clone();
+            let url_salt = settings.browser.browser_url_salt;
             web_view.connect_uri_notify(move |wv| {
                 let uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
                 if !uri.is_empty() {
                     let bek_hash = if !bek.is_empty() {
-                        calculate_browser_exam_key_hash(&bek, &uri)
+                        if url_salt {
+                            calculate_browser_exam_key_hash(&bek, &uri)
+                        } else {
+                            bek.clone()
+                        }
                     } else {
                         String::new()
                     };
                     let ck_hash = if !ck.is_empty() {
-                        calculate_configuration_key_hash(&ck, &uri)
+                        if url_salt {
+                            calculate_configuration_key_hash(&ck, &uri)
+                        } else {
+                            ck.clone()
+                        }
                     } else {
                         String::new()
                     };
@@ -1127,19 +1405,20 @@ impl BrowserPane {
                 }
                 *p.current_url.borrow_mut() = uri;
                 p.sync_navigation_chrome();
-                let title = p.current_title.borrow().clone();
-                act(PaneAction::TitleOrUrlChanged { id, title });
+                let resolved = p.title_label.text().to_string();
+                act(PaneAction::TitleOrUrlChanged { id, title: resolved });
             });
         }
-        // Track webpage favicon for Action Center sidebar & Alt+Tab switcher cards
+        // Track webpage favicon for Window Title Bar, Action Center sidebar & Alt+Tab switcher cards
         {
             let p = Rc::clone(&pane);
             let act = Rc::clone(&on_action);
             web_view.connect_favicon_notify(move |wv| {
                 let pb = wv.favicon().and_then(surface_to_pixbuf);
+                p.update_titlebar_icon(pb.as_ref());
                 *p.current_favicon.borrow_mut() = pb;
-                let title = p.current_title.borrow().clone();
-                act(PaneAction::TitleOrUrlChanged { id, title });
+                let resolved = p.title_label.text().to_string();
+                act(PaneAction::TitleOrUrlChanged { id, title: resolved });
             });
         }
 
@@ -1163,11 +1442,34 @@ impl BrowserPane {
                 let p_snap = Rc::clone(&pane);
                 let act_load = Rc::clone(&on_action);
                 web_view.connect_load_changed(move |wv, ev| match ev {
-                    webkit2gtk::LoadEvent::Started
-                    | webkit2gtk::LoadEvent::Redirected
-                    | webkit2gtk::LoadEvent::Committed => {
+                    webkit2gtk::LoadEvent::Started => {
+                        if !p_snap.pending_error_page_load.replace(false) {
+                            p_snap.showing_error_page.set(false);
+                        }
                         gen_c.set(gen_c.get().wrapping_add(1));
                         set_p(wv.estimated_load_progress().clamp(0.08, 0.98));
+                    }
+                    webkit2gtk::LoadEvent::Redirected => {
+                        gen_c.set(gen_c.get().wrapping_add(1));
+                        set_p(wv.estimated_load_progress().clamp(0.08, 0.98));
+                    }
+                    webkit2gtk::LoadEvent::Committed => {
+                        gen_c.set(gen_c.get().wrapping_add(1));
+                        set_p(wv.estimated_load_progress().clamp(0.08, 0.98));
+                        p_snap.has_explicit_title.set(false);
+                        let new_host = wv
+                            .uri()
+                            .and_then(|u| Url::parse(u.as_str()).ok())
+                            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                            .unwrap_or_default();
+                        let mut prev_host = p_snap.last_favicon_host.borrow_mut();
+                        if *prev_host != new_host {
+                            *prev_host = new_host;
+                            drop(prev_host);
+                            *p_snap.current_favicon.borrow_mut() = None;
+                            p_snap.update_titlebar_icon(None);
+                        }
+                        p_snap.sync_navigation_chrome();
                     }
                     webkit2gtk::LoadEvent::Finished => {
                         let gen = gen_c.get().wrapping_add(1);
@@ -1186,10 +1488,15 @@ impl BrowserPane {
                             },
                         );
                         if let Some(uri) = wv.uri() {
-                            act_load(PaneAction::PageLoaded {
-                                url: uri.to_string(),
-                            });
+                            let uri_s = uri.to_string();
+                            if !p_snap.showing_error_page.get()
+                                && (uri_s.starts_with("http://") || uri_s.starts_with("https://"))
+                            {
+                                *p_snap.last_good_url.borrow_mut() = Some(uri_s.clone());
+                            }
+                            act_load(PaneAction::PageLoaded { url: uri_s });
                         }
+                        p_snap.sync_navigation_chrome();
                         // Pre-cache live WebView snapshot shortly after page finishes painting
                         let p_c = Rc::clone(&p_snap);
                         glib::timeout_add_local_once(
@@ -1219,11 +1526,54 @@ impl BrowserPane {
                 let pb = load_progress;
                 let gen_c = load_gen;
                 let frac_c = load_fraction;
-                web_view.connect_load_failed(move |_, _, _, _| {
+                let url_policy = window_settings.url_policy;
+                let act_err = Rc::clone(&on_action);
+                let p_err = Rc::clone(&pane);
+                web_view.connect_load_failed(move |wv, _ev, failing_uri, err| {
                     gen_c.set(gen_c.get().wrapping_add(1));
                     frac_c.set(0.0);
                     pb.hide();
-                    false
+
+                    // Ignore intentional cancellations / policy decisions / downloads (ControlResponsibility parity)
+                    let msg = err.message().to_string();
+                    let lower_msg = msg.to_ascii_lowercase();
+                    if lower_msg.contains("cancelled")
+                        || lower_msg.contains("canceled")
+                        || lower_msg.contains("frame load interrupted")
+                        || lower_msg.contains("plugin will handle load")
+                    {
+                        return false;
+                    }
+
+                    let show_url = matches!(
+                        url_policy,
+                        UrlPolicy::LoadError | UrlPolicy::BeforeTitle | UrlPolicy::Always
+                    );
+                    if show_url {
+                        act_err(PaneAction::Log(format!(
+                            "Page load failed for '{failing_uri}': {msg}"
+                        )));
+                    } else {
+                        act_err(PaneAction::Log(format!("Page load failed: {msg}")));
+                    }
+                    let safe_url = if show_url {
+                        assets::escape_html(failing_uri)
+                    } else {
+                        String::new()
+                    };
+                    let html = assets::LOAD_ERROR_HTML
+                        .replace("%%TITLE%%", i18n::tr(TextKey::LoadErrorTitle))
+                        .replace("%%HEADING%%", i18n::tr(TextKey::LoadErrorHeading))
+                        .replace("%%URL%%", &safe_url)
+                        .replace("%%REASON%%", &assets::escape_html(&msg))
+                        .replace("%%BACK%%", i18n::tr(TextKey::LoadErrorBackButton))
+                        .replace("%%RETRY%%", i18n::tr(TextKey::ReloadTooltip));
+                    p_err.pending_error_page_load.set(true);
+                    p_err.showing_error_page.set(true);
+                    *p_err.last_failed_url.borrow_mut() = Some(failing_uri.to_string());
+                    wv.load_alternate_html(&html, failing_uri, None);
+                    p_err.sync_navigation_chrome();
+                    true
                 });
             }
         }
@@ -1253,6 +1603,24 @@ impl BrowserPane {
                                     if let Some(uri_gstr) = req.uri() {
                                         let uri = uri_gstr.as_str();
                                         let lower = uri.to_ascii_lowercase();
+
+                                        // Internal error/blocked-page navigation actions (always allowed, even without JS or under URL filter)
+                                        if lower == "seb-internal://back" {
+                                            decision.ignore();
+                                            let p_back = Rc::clone(&p_pol);
+                                            glib::idle_add_local_once(move || {
+                                                p_back.go_back_from_error();
+                                            });
+                                            return true;
+                                        }
+                                        if lower == "seb-internal://retry" {
+                                            decision.ignore();
+                                            let p_retry = Rc::clone(&p_pol);
+                                            glib::idle_add_local_once(move || {
+                                                p_retry.retry_failed_load();
+                                            });
+                                            return true;
+                                        }
 
                                         // Block file:// and mailto: unconditionally (parity!)
                                         if lower.starts_with("file://") || lower.starts_with("mailto:") {
@@ -1284,7 +1652,11 @@ impl BrowserPane {
                                             decision.ignore();
                                             let safe_uri = assets::escape_html(uri);
                                             let html = assets::BLOCKED_PAGE_HTML.replace("%%URL%%", &safe_uri);
-                                            wv.load_html(&html, Some(uri));
+                                            p_pol.pending_error_page_load.set(true);
+                                            p_pol.showing_error_page.set(true);
+                                            *p_pol.last_failed_url.borrow_mut() = Some(uri.to_string());
+                                            wv.load_alternate_html(&html, uri, None);
+                                            p_pol.sync_navigation_chrome();
                                             return true;
                                         }
 
@@ -1392,7 +1764,14 @@ impl BrowserPane {
             let reset_on_quit = settings.browser.reset_on_quit_url;
             let allow_reconfig = settings.security.allow_reconfiguration
                 && settings.browser.allow_configuration_downloads;
-            let popup_policy = settings.browser.popup_policy;
+            let popup_policy = if settings.browser.block_popup_windows {
+                PopupPolicy::Block
+            } else {
+                settings
+                    .browser
+                    .script_popup_policy
+                    .unwrap_or(settings.browser.popup_policy)
+            };
             let p = Rc::clone(&pane);
             let act = Rc::clone(&on_action);
             web_view.connect_create(move |wv, action| {
@@ -1430,14 +1809,15 @@ impl BrowserPane {
             });
         }
 
-        // Printing enforcement (`window.print()` blocked when !allow_print; guarded by external modal when allowed)
+        // Printing enforcement (`window.print()` routed through custom frameless SEB Print modal, never native GtkPrintUnixDialog!)
         {
             let allow_print = settings.browser.allow_print;
-            let win_c = parent_window.clone();
-            web_view.connect_print(move |_, op| {
+            let p_print = Rc::clone(&pane);
+            web_view.connect_print(move |_, _op| {
                 if allow_print {
-                    dialogs::with_external_modal(|| {
-                        op.run_dialog(Some(&win_c));
+                    let p_c = Rc::clone(&p_print);
+                    glib::idle_add_local_once(move || {
+                        p_c.print_page();
                     });
                 }
                 true
@@ -1574,20 +1954,118 @@ impl BrowserPane {
             });
         }
 
-        // Strict TLS/SSL certificate error rejection with clean light-themed page
+        // Strict TLS/SSL certificate error handling + In-Memory Embedded TLS CA Verification (type==0)
         {
-            web_view.connect_load_failed_with_tls_errors(move |wv, failing_uri, _, _| {
+            let embedded_certs = settings.security.embedded_tls_certificates.clone();
+            let ctx_tls = context.clone();
+            let act_tls = Rc::clone(&on_action);
+            let p_tls = Rc::clone(&pane);
+            web_view.connect_load_failed_with_tls_errors(move |wv, failing_uri, cert, _errs| {
+                if !embedded_certs.is_empty() {
+                    let matched = cert.certificate().is_some_and(|peer_der| {
+                        let peer_bytes: &[u8] = peer_der.as_ref();
+                        !peer_bytes.is_empty()
+                            && embedded_certs
+                                .iter()
+                                .any(|c| !c.der_bytes.is_empty() && c.der_bytes.as_slice() == peer_bytes)
+                    });
+                    if matched {
+                        if let Ok(parsed) = Url::parse(failing_uri) {
+                            if let Some(host) = parsed.host_str() {
+                                ctx_tls.allow_tls_certificate_for_host(cert, host);
+                                act_tls(PaneAction::Log(format!(
+                                    "Accepted embedded in-memory TLS certificate for host '{host}'."
+                                )));
+                                let wv_c = wv.clone();
+                                let uri_s = failing_uri.to_string();
+                                glib::idle_add_local_once(move || {
+                                    wv_c.load_uri(&uri_s);
+                                });
+                                return true;
+                            }
+                        }
+                    }
+                }
                 let safe_uri = assets::escape_html(failing_uri);
                 let html = assets::TLS_ERROR_HTML.replace("%%URL%%", &safe_uri);
-                wv.load_html(&html, Some(failing_uri));
+                p_tls.pending_error_page_load.set(true);
+                p_tls.showing_error_page.set(true);
+                *p_tls.last_failed_url.borrow_mut() = Some(failing_uri.to_string());
+                wv.load_alternate_html(&html, failing_uri, None);
+                p_tls.sync_navigation_chrome();
                 true
             });
         }
 
-        // Context menu policy
+        // Context menu policy — custom in-pane SEB context menu (ZERO native GtkMenu!)
         {
             let allow_right = settings.mouse.allow_right_button;
-            web_view.connect_context_menu(move |_, _, _, _| !allow_right);
+            let allow_devtools = window_settings.allow_developer_console;
+            let p_ctx = Rc::clone(&pane);
+            web_view.connect_context_menu(move |wv, _menu, event, hit| {
+                if !allow_right {
+                    return true;
+                }
+                let (cx, cy) = event
+                    .coords()
+                    .map(|(x, y)| (x as i32, y as i32))
+                    .unwrap_or((16, 16));
+                let is_editable = hit.context_is_editable();
+                let is_selection = hit.context_is_selection();
+                let link_uri = if hit.context_is_link() {
+                    hit.link_uri().map(|s| s.to_string())
+                } else {
+                    None
+                };
+                p_ctx.show_custom_context_menu(
+                    wv,
+                    cx,
+                    cy,
+                    is_editable,
+                    is_selection,
+                    link_uri,
+                    allow_devtools,
+                );
+                true
+            });
+        }
+
+        // Custom in-pane SEB <select> dropdown (replaces WebKitGTK's native GtkMenu popup!)
+        {
+            let p_opt = Rc::clone(&pane);
+            web_view.connect_show_option_menu(move |_wv, menu, _event, rect| {
+                p_opt.show_custom_option_menu(menu, *rect);
+                true
+            });
+        }
+
+        // Custom frameless SEB Color Picker modal (replaces native GtkColorChooserDialog!)
+        {
+            let win_c = parent_window.clone();
+            web_view.connect_run_color_chooser(move |_, req| {
+                let req_c = req.clone();
+                let win_idle = win_c.clone();
+                glib::idle_add_local_once(move || {
+                    let initial = req_c.rgba();
+                    if let Some(chosen) = dialogs::show_color_chooser_dialog(Some(&win_idle), initial)
+                    {
+                        req_c.set_rgba(&chosen);
+                        req_c.finish();
+                    } else {
+                        req_c.cancel();
+                    }
+                });
+                true
+            });
+        }
+
+        // Suppress native OS web notification popups
+        web_view.connect_show_notification(|_, _| true);
+
+        // Keep WebInspector (DevTools) strictly docked inside the SEB pane — never a detached OS GTK window!
+        if let Some(insp) = web_view.inspector() {
+            insp.connect_detach(|_| true);
+            insp.connect_open_window(|_| true);
         }
 
         // Media Capture (camera / microphone / screen share), geolocation, and notification permissions
@@ -1621,10 +2099,13 @@ impl BrowserPane {
             });
         }
 
-        // Sandboxed File Upload Chooser (parity with browser_window.cpp:304-429!)
+        // Sandboxed File Upload Chooser (respects allowCustomDownUploadLocation & showFileSystemElementPath)
+        // Handled asynchronously via glib::idle_add_local_once (per WebKit2GTK run-file-chooser docs)
+        // so WebKit finishes releasing its click/pointer grab before SebModal mounts on the overlay.
         {
             let allow_uploads = settings.browser.allow_uploads;
             let allow_custom = settings.browser.allow_custom_down_upload_location;
+            let show_path = settings.browser.show_file_system_element_path;
             let win_c = parent_window.clone();
             let base_dir = upload_base_dir;
             web_view.connect_run_file_chooser(move |_, req| {
@@ -1632,39 +2113,49 @@ impl BrowserPane {
                     req.cancel();
                     return true;
                 }
-                let multiple = req.selects_multiple();
-                let mimes: Vec<String> = req
-                    .mime_types()
-                    .into_iter()
-                    .map(|s| s.to_string())
-                    .collect();
-                let selected = dialogs::show_upload_file_chooser(
-                    Some(&win_c),
-                    &base_dir,
-                    multiple,
-                    allow_custom,
-                    &mimes,
-                );
-                if selected.is_empty() {
-                    req.cancel();
-                } else {
-                    let strs: Vec<String> = selected
-                        .iter()
-                        .map(|p| p.to_string_lossy().to_string())
+                let req_c = req.clone();
+                let win_idle = win_c.clone();
+                let base_idle = base_dir.clone();
+                glib::idle_add_local_once(move || {
+                    let multiple = req_c.selects_multiple();
+                    let mimes: Vec<String> = req_c
+                        .mime_types()
+                        .into_iter()
+                        .map(|s| s.to_string())
                         .collect();
-                    let refs: Vec<&str> = strs.iter().map(|s| s.as_str()).collect();
-                    req.select_files(&refs);
-                }
+                    let selected = dialogs::show_upload_file_chooser(
+                        Some(&win_idle),
+                        &base_idle,
+                        multiple,
+                        allow_custom,
+                        show_path,
+                        &mimes,
+                    );
+                    if selected.is_empty() {
+                        req_c.cancel();
+                    } else {
+                        let strs: Vec<String> = selected
+                            .iter()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .collect();
+                        let refs: Vec<&str> = strs.iter().map(|s| s.as_str()).collect();
+                        req_c.select_files(&refs);
+                    }
+                });
                 true
             });
         }
 
-        // Ctrl + Mouse Wheel zoom & blocking
+        // Ctrl + Mouse Wheel zoom & Alt + Mouse Wheel policy
         {
-            let allow_zoom = settings.browser.allow_page_zoom;
+            let allow_zoom = allow_any_zoom;
+            let allow_alt_wheel = settings.mouse.enable_alt_mouse_wheel;
             let p = Rc::clone(&pane);
             web_view.add_events(gdk::EventMask::SCROLL_MASK);
             web_view.connect_scroll_event(move |_, ev| {
+                if ev.state().contains(gdk::ModifierType::MOD1_MASK) && !allow_alt_wheel {
+                    return glib::Propagation::Stop;
+                }
                 if ev.state().contains(gdk::ModifierType::CONTROL_MASK) {
                     if allow_zoom {
                         let (_, dy) = ev.delta();
@@ -1689,14 +2180,15 @@ impl BrowserPane {
             let act = Rc::clone(&on_action);
             let p_click = Rc::clone(&pane);
             web_view.connect_button_press_event(move |wv, ev| {
-                p_click.close_zoom_popup();
+                p_click.close_menu_popup();
+                p_click.close_downloads_popup();
                 let button = ev.button();
                 if button == 2 && !allow_middle {
                     return glib::Propagation::Stop;
                 }
                 if button == 8 {
                     if allow_back {
-                        wv.go_back();
+                        p_click.go_back();
                     }
                     return glib::Propagation::Stop;
                 }
@@ -1917,9 +2409,24 @@ impl BrowserPane {
         }
     }
 
+    pub fn update_titlebar_icon(&self, pb: Option<&gdk_pixbuf::Pixbuf>) {
+        if let Some(src) = pb {
+            if let Some(scaled) = src.scale_simple(15, 15, gdk_pixbuf::InterpType::Bilinear) {
+                self.title_icon.set_from_pixbuf(Some(&scaled));
+                return;
+            }
+        }
+        if let Some(fallback) = assets::pixbuf_from_bytes(assets::ICON_SEB_PNG, 15, 15) {
+            self.title_icon.set_from_pixbuf(Some(&fallback));
+        }
+    }
+
     pub fn sync_navigation_chrome(&self) {
         if let Some(ref b) = self.back_btn {
-            b.set_sensitive(self.web_view.can_go_back());
+            let can_escape_error = self.showing_error_page.get()
+                && (self.last_good_url.borrow().is_some()
+                    || !self.home_url_target.trim().is_empty());
+            b.set_sensitive(self.web_view.can_go_back() || can_escape_error);
         }
         if let Some(ref b) = self.fwd_btn {
             b.set_sensitive(self.web_view.can_go_forward());
@@ -1929,12 +2436,136 @@ impl BrowserPane {
         if let Some(ref e) = self.url_entry {
             e.set_text(&url);
         }
-        if let Some(ref lbl) = self.toolbar_title_label {
-            if self.window_settings.url_policy == UrlPolicy::BeforeTitle && !url.is_empty() {
-                lbl.set_text(&format!("{url}  —  {title}"));
+        let resolved = resolve_titlebar_text(
+            self.window_settings.url_policy,
+            &url,
+            &title,
+            self.has_explicit_title.get(),
+            &self.title_suffix,
+        );
+        self.title_label.set_text(&resolved);
+    }
+
+    pub fn upsert_download_item(&self, update: &DownloadItemUpdate, open_popup: bool) {
+        if let Some(ref btn) = self.downloads_btn {
+            btn.show();
+        }
+        self.downloads_empty_label.hide();
+
+        let status_text = match update.status {
+            DownloadItemStatus::InProgress => format!("{}%", (update.fraction.clamp(0.0, 1.0) * 100.0).round() as i32),
+            DownloadItemStatus::Completed => i18n::tr(TextKey::DownloadStatusCompleted).to_string(),
+            DownloadItemStatus::Cancelled => i18n::tr(TextKey::DownloadStatusCancelled).to_string(),
+            DownloadItemStatus::Failed => i18n::tr(TextKey::DownloadStatusFailed).to_string(),
+        };
+
+        let mut rows = self.download_rows.borrow_mut();
+        if let Some(existing) = rows.get(&update.id) {
+            existing.progress.set_fraction(update.fraction.clamp(0.0, 1.0));
+            existing.status_label.set_text(&status_text);
+            *existing.path.borrow_mut() = update.path.clone();
+            if update.status == DownloadItemStatus::InProgress {
+                existing.cancel_btn.show();
+                existing.open_btn.hide();
             } else {
-                lbl.set_text(&title);
+                existing.cancel_btn.hide();
+                if self.open_downloads
+                    && update.status == DownloadItemStatus::Completed
+                    && update.path.is_some()
+                {
+                    existing.open_btn.show();
+                } else {
+                    existing.open_btn.hide();
+                }
             }
+        } else {
+            let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            card.style_context().add_class("seb-download-item");
+
+            let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let name_lbl = gtk::Label::new(Some(&update.filename));
+            name_lbl.set_xalign(0.0);
+            name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            name_lbl.set_max_width_chars(28);
+            top.pack_start(&name_lbl, true, true, 0);
+
+            let path_cell = Rc::new(RefCell::new(update.path.clone()));
+            let open_btn = gtk::Button::with_label(i18n::tr(TextKey::DownloadOpenButton));
+            open_btn.style_context().add_class("seb-chrome-btn");
+            open_btn.set_can_focus(false);
+            open_btn.set_no_show_all(true);
+            {
+                let act = Rc::clone(&self.on_action);
+                let p_c = Rc::clone(&path_cell);
+                open_btn.connect_clicked(move |_| {
+                    if let Some(ref p) = *p_c.borrow() {
+                        act(PaneAction::OpenDownloadedFile(p.clone()));
+                    }
+                });
+            }
+            top.pack_end(&open_btn, false, false, 0);
+
+            let cancel_btn = gtk::Button::with_label("×");
+            cancel_btn.style_context().add_class("seb-chrome-btn");
+            cancel_btn.set_can_focus(false);
+            cancel_btn.set_tooltip_text(Some(i18n::tr(TextKey::DownloadCancelTooltip)));
+            cancel_btn.set_no_show_all(true);
+            {
+                let act = Rc::clone(&self.on_action);
+                let dl_id = update.id;
+                cancel_btn.connect_clicked(move |_| {
+                    act(PaneAction::CancelDownload(dl_id));
+                });
+            }
+            top.pack_end(&cancel_btn, false, false, 0);
+
+            let progress = gtk::ProgressBar::new();
+            progress.set_fraction(update.fraction.clamp(0.0, 1.0));
+            progress.set_size_request(230, 6);
+
+            let status_label = gtk::Label::new(Some(&status_text));
+            status_label.style_context().add_class("seb-download-status");
+            status_label.set_xalign(0.0);
+
+            card.pack_start(&top, false, false, 0);
+            card.pack_start(&progress, false, false, 0);
+            card.pack_start(&status_label, false, false, 0);
+            card.show_all();
+
+            if update.status == DownloadItemStatus::InProgress {
+                cancel_btn.show();
+                open_btn.hide();
+            } else {
+                cancel_btn.hide();
+                if self.open_downloads
+                    && update.status == DownloadItemStatus::Completed
+                    && update.path.is_some()
+                {
+                    open_btn.show();
+                } else {
+                    open_btn.hide();
+                }
+            }
+
+            self.downloads_list_box.pack_start(&card, false, false, 0);
+            rows.insert(
+                update.id,
+                DownloadRowWidgets {
+                    progress,
+                    status_label,
+                    cancel_btn,
+                    open_btn,
+                    path: path_cell,
+                },
+            );
+        }
+        drop(rows);
+
+        if open_popup && !self.downloads_overlay.is_visible() {
+            self.close_menu_popup();
+            self.close_find_bar();
+            self.downloads_overlay.show();
+            self.overlay.queue_resize();
         }
     }
 
@@ -2034,6 +2665,7 @@ impl BrowserPane {
     }
 
     pub fn set_windowed_rect(&self, workspace: &gtk::Layout, rect: PaneRect, snapped: bool) {
+        self.pending_initial_layout.set(false);
         self.maximized.set(false);
         self.snapped.set(snapped);
         let ctx = self.frame_box.style_context();
@@ -2064,21 +2696,35 @@ impl BrowserPane {
         }
     }
 
+    pub fn mark_pending_initial_layout(&self) {
+        self.pending_initial_layout.set(true);
+    }
+
     pub fn on_workspace_resized(&self, workspace: &gtk::Layout, alloc_w: i32, alloc_h: i32) {
         let ws_w = alloc_w.max(MIN_WINDOW_WIDTH);
         let ws_h = alloc_h.max(MIN_WINDOW_HEIGHT);
         let (min_w, min_h) = self.min_size();
-        let target = if self.maximized.get() {
-            PaneRect { x: 0, y: 0, w: ws_w, h: ws_h }
+        if !self.maximized.get()
+            && self.pending_initial_layout.get()
+            && alloc_w >= 100
+            && alloc_h >= 100
+        {
+            self.pending_initial_layout.set(false);
+            let rect = Self::compute_initial_subwindow_rect(ws_w, ws_h, &self.window_settings);
+            self.set_windowed_rect(workspace, rect, false);
         } else {
-            let mut cur = *self.current_rect.borrow();
-            cur.w = cur.w.clamp(min_w, ws_w);
-            cur.h = cur.h.clamp(min_h, ws_h);
-            cur.x = cur.x.clamp(-cur.w + 80, (ws_w - 80).max(0));
-            cur.y = cur.y.clamp(0, (ws_h - TITLE_BAR_HEIGHT).max(0));
-            cur
-        };
-        self.apply_rect(workspace, target);
+            let target = if self.maximized.get() {
+                PaneRect { x: 0, y: 0, w: ws_w, h: ws_h }
+            } else {
+                let mut cur = *self.current_rect.borrow();
+                cur.w = cur.w.clamp(min_w, ws_w);
+                cur.h = cur.h.clamp(min_h, ws_h);
+                cur.x = cur.x.clamp(-cur.w + 80, (ws_w - 80).max(0));
+                cur.y = cur.y.clamp(0, (ws_h - TITLE_BAR_HEIGHT).max(0));
+                cur
+            };
+            self.apply_rect(workspace, target);
+        }
         // gtk::Layout allocates children using their requisition inside Layout::size_allocate,
         // so after updating root.set_size_request(...) mid-allocation we must queue BOTH
         // root and workspace once so gtk::Layout assigns the updated rect (guarded by last_ws_size).
@@ -2123,30 +2769,339 @@ impl BrowserPane {
         self.set_zoom_percent(100);
     }
 
-    fn toggle_zoom_popup(&self) {
-        if self.zoom_overlay.is_visible() {
-            self.zoom_overlay.hide();
+    pub(crate) fn toggle_menu_popup(&self) {
+        if self.menu_overlay.is_visible() {
+            self.menu_overlay.hide();
         } else {
             self.close_find_bar();
+            self.close_downloads_popup();
             if let Some(ref lbl) = *self.zoom_pct_label.borrow() {
                 lbl.set_label(&format!("{}%", self.zoom_percent.get()));
             }
-            self.zoom_overlay.show();
+            self.menu_overlay.show();
             self.overlay.queue_resize();
         }
     }
 
-    fn close_zoom_popup(&self) {
-        if self.zoom_overlay.is_visible() {
-            self.zoom_overlay.hide();
+    pub fn close_menu_popup(&self) {
+        if self.menu_overlay.is_visible() {
+            self.menu_overlay.hide();
         }
+    }
+
+    fn toggle_downloads_popup(&self) {
+        if self.downloads_overlay.is_visible() {
+            self.downloads_overlay.hide();
+        } else {
+            self.close_menu_popup();
+            self.close_find_bar();
+            self.downloads_overlay.show();
+            self.overlay.queue_resize();
+        }
+    }
+
+    pub fn close_downloads_popup(&self) {
+        if self.downloads_overlay.is_visible() {
+            self.downloads_overlay.hide();
+        }
+    }
+
+    pub fn close_web_popup(&self) {
+        if let Some((scrim, on_close)) = self.active_web_popup.borrow_mut().take() {
+            scrim.hide();
+            self.web_overlay.remove(&scrim);
+            if let Some(cb) = on_close {
+                cb();
+            }
+        }
+    }
+
+    fn mount_web_popup(
+        self: &Rc<Self>,
+        card: &gtk::Widget,
+        x: i32,
+        y: i32,
+        min_w: i32,
+        max_h: i32,
+        on_close: Option<Box<dyn Fn()>>,
+    ) {
+        self.close_web_popup();
+        let scrim = gtk::EventBox::new();
+        scrim.set_visible_window(false);
+        scrim.set_halign(gtk::Align::Fill);
+        scrim.set_valign(gtk::Align::Fill);
+        scrim.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
+
+        let fixed = gtk::Fixed::new();
+        let card_eb = gtk::EventBox::new();
+        card_eb.set_visible_window(true);
+        card_eb.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
+        // Stop clicks on the popup card from bubbling to the dismiss scrim
+        card_eb.connect_button_press_event(|_, _| glib::Propagation::Stop);
+        card_eb.add(card);
+
+        let (_, nat) = card.preferred_size();
+        let pop_w = nat.width.max(min_w).min(420);
+        let pop_h = nat.height.max(32).min(max_h);
+        card_eb.set_size_request(pop_w, -1);
+
+        let ov_w = self.web_overlay.allocated_width().max(pop_w + 12);
+        let ov_h = self.web_overlay.allocated_height().max(pop_h + 12);
+        let px = x.clamp(4, (ov_w - pop_w - 4).max(4));
+        let py = if y + pop_h + 6 <= ov_h {
+            y.max(4)
+        } else {
+            (y - pop_h - 4).clamp(4, (ov_h - pop_h - 4).max(4))
+        };
+
+        fixed.put(&card_eb, px, py);
+        scrim.add(&fixed);
+
+        {
+            let p_c = Rc::clone(self);
+            scrim.connect_button_press_event(move |_, _| {
+                p_c.close_web_popup();
+                glib::Propagation::Stop
+            });
+        }
+
+        self.web_overlay.add_overlay(&scrim);
+        self.web_overlay.reorder_overlay(&scrim, -1);
+        scrim.show_all();
+        *self.active_web_popup.borrow_mut() = Some((scrim, on_close));
+    }
+
+    fn show_custom_option_menu(self: &Rc<Self>, menu: &webkit2gtk::OptionMenu, rect: gdk::Rectangle) {
+        let count = menu.n_items();
+        if count == 0 {
+            menu.close();
+            return;
+        }
+        let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        outer.style_context().add_class("seb-option-popup");
+
+        let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        let est_h = ((count as i32) * 30 + 8).min(260);
+        scroll.set_min_content_height(est_h);
+        scroll.set_max_content_height(260);
+
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        let menu_c = menu.clone();
+        for idx in 0..count {
+            let Some(mut item) = menu.item(idx) else {
+                continue;
+            };
+            let label_txt = item.label().map(|s| s.to_string()).unwrap_or_default();
+            if item.is_group_label() {
+                let lbl = gtk::Label::new(Some(&label_txt));
+                lbl.set_xalign(0.0);
+                lbl.set_margin_start(8);
+                lbl.set_margin_end(8);
+                lbl.set_margin_top(4);
+                lbl.set_margin_bottom(2);
+                lbl.style_context().add_class("seb-secondary-text");
+                list.pack_start(&lbl, false, false, 0);
+                continue;
+            }
+            let display = if item.is_group_child() {
+                format!("  {label_txt}")
+            } else {
+                label_txt
+            };
+            let btn = gtk::Button::new();
+            btn.set_can_focus(false);
+            btn.style_context().add_class("seb-context-item");
+            if item.is_selected() {
+                btn.style_context().add_class("seb-option-selected");
+            }
+            btn.set_sensitive(item.is_enabled());
+            let lbl = gtk::Label::new(Some(&display));
+            lbl.set_xalign(0.0);
+            lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            btn.add(&lbl);
+            let m = menu_c.clone();
+            let p_c = Rc::clone(self);
+            btn.connect_clicked(move |_| {
+                // Remove overlay without triggering cancel-close, then activate item
+                if let Some((scrim, _)) = p_c.active_web_popup.borrow_mut().take() {
+                    scrim.hide();
+                    p_c.web_overlay.remove(&scrim);
+                }
+                m.activate_item(idx);
+            });
+            list.pack_start(&btn, false, false, 0);
+        }
+        scroll.add(&list);
+        outer.pack_start(&scroll, true, true, 0);
+        outer.show_all();
+
+        let m_close = menu.clone();
+        let on_close: Box<dyn Fn()> = Box::new(move || {
+            m_close.close();
+        });
+        let min_w = rect.width().clamp(160, 380);
+        self.mount_web_popup(
+            outer.upcast_ref(),
+            rect.x(),
+            rect.y() + rect.height(),
+            min_w,
+            272,
+            Some(on_close),
+        );
+
+        let p_weak = Rc::downgrade(self);
+        menu.connect_close(move |_| {
+            if let Some(p) = p_weak.upgrade() {
+                if let Some((scrim, _)) = p.active_web_popup.borrow_mut().take() {
+                    scrim.hide();
+                    p.web_overlay.remove(&scrim);
+                }
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn show_custom_context_menu(
+        self: &Rc<Self>,
+        wv: &WebView,
+        x: i32,
+        y: i32,
+        is_editable: bool,
+        is_selection: bool,
+        link_uri: Option<String>,
+        allow_devtools: bool,
+    ) {
+        let menu_box = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        menu_box.style_context().add_class("seb-context-popup");
+
+        let add_item = |box_: &gtk::Box, label: &str, enabled: bool, on_click: Box<dyn Fn()>| {
+            let btn = gtk::Button::new();
+            btn.set_can_focus(false);
+            btn.set_sensitive(enabled);
+            btn.style_context().add_class("seb-context-item");
+            let lbl = gtk::Label::new(Some(label));
+            lbl.set_xalign(0.0);
+            btn.add(&lbl);
+            let p_c = Rc::clone(self);
+            btn.connect_clicked(move |_| {
+                p_c.close_web_popup();
+                on_click();
+            });
+            box_.pack_start(&btn, false, false, 0);
+        };
+        let add_sep = |box_: &gtk::Box| {
+            let sep = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            sep.style_context().add_class("seb-context-sep");
+            sep.set_size_request(-1, 1);
+            box_.pack_start(&sep, false, false, 0);
+        };
+
+        // Navigation items
+        if self.window_settings.allow_backward_navigation {
+            let p1 = Rc::clone(self);
+            add_item(
+                &menu_box,
+                "Back",
+                wv.can_go_back() || self.showing_error_page.get(),
+                Box::new(move || p1.go_back()),
+            );
+        }
+        if self.window_settings.allow_forward_navigation {
+            let wv_f = wv.clone();
+            add_item(
+                &menu_box,
+                "Forward",
+                wv.can_go_forward(),
+                Box::new(move || wv_f.go_forward()),
+            );
+        }
+        if self.window_settings.allow_reloading {
+            let p_r = Rc::clone(self);
+            add_item(&menu_box, "Reload", true, Box::new(move || p_r.reload()));
+        }
+
+        // Editing / Selection items
+        if is_editable || is_selection {
+            add_sep(&menu_box);
+            if is_editable {
+                let wv_c = wv.clone();
+                add_item(
+                    &menu_box,
+                    "Cut",
+                    is_selection,
+                    Box::new(move || wv_c.execute_editing_command("Cut")),
+                );
+            }
+            if is_selection || is_editable {
+                let wv_c = wv.clone();
+                add_item(
+                    &menu_box,
+                    "Copy",
+                    is_selection,
+                    Box::new(move || wv_c.execute_editing_command("Copy")),
+                );
+            }
+            if is_editable {
+                let wv_c = wv.clone();
+                add_item(
+                    &menu_box,
+                    "Paste",
+                    true,
+                    Box::new(move || wv_c.execute_editing_command("Paste")),
+                );
+                let wv_s = wv.clone();
+                add_item(
+                    &menu_box,
+                    "Select All",
+                    true,
+                    Box::new(move || wv_s.execute_editing_command("SelectAll")),
+                );
+            }
+        }
+
+        if let Some(uri) = link_uri {
+            add_sep(&menu_box);
+            let uri_copy = uri.clone();
+            add_item(
+                &menu_box,
+                "Copy Link Address",
+                true,
+                Box::new(move || {
+                    let cb = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
+                    cb.set_text(&uri_copy);
+                }),
+            );
+        }
+
+        if allow_devtools {
+            add_sep(&menu_box);
+            let p_d = Rc::clone(self);
+            add_item(
+                &menu_box,
+                "Inspect Element",
+                true,
+                Box::new(move || p_d.open_dev_tools()),
+            );
+        }
+
+        menu_box.show_all();
+        self.mount_web_popup(menu_box.upcast_ref(), x, y, 168, 320, None);
+    }
+
+    pub fn close_all_popups(&self) {
+        self.close_menu_popup();
+        self.close_downloads_popup();
+        self.close_find_bar();
+        self.close_web_popup();
     }
 
     pub fn toggle_find_bar(&self) {
         if self.find_overlay.is_visible() {
             self.close_find_bar();
         } else {
-            self.close_zoom_popup();
+            self.close_menu_popup();
+            self.close_downloads_popup();
             self.find_overlay.show();
             self.overlay.queue_resize();
             self.find_entry.grab_focus();
@@ -2167,6 +3122,13 @@ impl BrowserPane {
         self.find_overlay.is_visible()
     }
 
+    pub fn is_any_popup_visible(&self) -> bool {
+        self.find_overlay.is_visible()
+            || self.menu_overlay.is_visible()
+            || self.downloads_overlay.is_visible()
+            || self.active_web_popup.borrow().is_some()
+    }
+
     pub fn focus_address_bar(&self) {
         if self.window_settings.allow_address_bar {
             if let Some(ref e) = self.url_entry {
@@ -2184,13 +3146,17 @@ impl BrowserPane {
             self.reload_confirm_active.set(true);
             let ok = dialogs::show_confirm(
                 None,
-                "Reload Page",
-                "Are you sure you want to reload the current page?",
+                i18n::tr(TextKey::ReloadConfirmTitle),
+                i18n::tr(TextKey::ReloadConfirmMessage),
             );
             self.reload_confirm_active.set(false);
             if !ok {
                 return;
             }
+        }
+        if self.showing_error_page.get() {
+            self.retry_failed_load();
+            return;
         }
         self.web_view.reload();
     }
@@ -2200,7 +3166,7 @@ impl BrowserPane {
             return;
         }
         if !self.home_message.trim().is_empty()
-            && !dialogs::show_confirm(None, "Navigate Home", &self.home_message)
+            && !dialogs::show_confirm(None, i18n::tr(TextKey::HomeConfirmTitle), &self.home_message)
         {
             return;
         }
@@ -2225,6 +3191,7 @@ impl BrowserPane {
     pub fn open_dev_tools(&self) {
         if self.window_settings.allow_developer_console {
             if let Some(insp) = self.web_view.inspector() {
+                insp.attach();
                 insp.show();
             }
         }
@@ -2246,11 +3213,24 @@ impl BrowserPane {
             .root
             .toplevel()
             .and_then(|w| w.downcast::<gtk::Window>().ok());
-        let default_dir = std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join("Documents"))
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(std::env::temp_dir);
-        let Some(job) = dialogs::show_print_dialog(parent.as_ref(), &default_dir) else {
+        let default_dir = if !self.allow_custom_down_upload_location
+            && self.upload_base_dir.is_dir()
+        {
+            self.upload_base_dir.clone()
+        } else if self.upload_base_dir.is_dir() {
+            self.upload_base_dir.clone()
+        } else {
+            std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join("Documents"))
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(std::env::temp_dir)
+        };
+        let Some(job) = dialogs::show_print_dialog(
+            parent.as_ref(),
+            &default_dir,
+            self.allow_custom_down_upload_location,
+            self.show_file_system_element_path,
+        ) else {
             return;
         };
 
@@ -2395,7 +3375,81 @@ impl BrowserPane {
         }
     }
 
+    pub fn draw_visible_overlays_onto(&self, cr: &cairo::Context, top_win: &gtk::Window) {
+        for ov_widget in [
+            &self.find_overlay,
+            &self.downloads_overlay,
+            &self.menu_overlay,
+        ] {
+            if ov_widget.is_visible() && ov_widget.is_mapped() {
+                if let Some((ox, oy)) = ov_widget.translate_coordinates(top_win, 0, 0) {
+                    let _ = cr.save();
+                    cr.translate(ox as f64, oy as f64);
+                    ov_widget.draw(cr);
+                    let _ = cr.restore();
+                }
+            }
+        }
+    }
+
+    pub fn load_inline_document(&self, html: &str, display_uri: &str) {
+        self.pending_error_page_load.set(true);
+        self.showing_error_page.set(true);
+        *self.last_failed_url.borrow_mut() = Some(display_uri.to_string());
+        self.web_view.load_alternate_html(html, display_uri, None);
+        self.sync_navigation_chrome();
+    }
+
+    pub fn go_back_from_error(&self) {
+        let failed_url = self.last_failed_url.borrow().clone();
+        if let Some(bfl) = self.web_view.back_forward_list() {
+            for item in bfl.back_list() {
+                if let Some(uri) = item.uri() {
+                    let u = uri.as_str();
+                    if u.is_empty()
+                        || u == "about:blank"
+                        || u.starts_with("seb-internal://")
+                    {
+                        continue;
+                    }
+                    if failed_url.as_deref().is_some_and(|f| f == u) {
+                        continue;
+                    }
+                    self.showing_error_page.set(false);
+                    self.web_view.go_to_back_forward_list_item(&item);
+                    return;
+                }
+            }
+        }
+        if let Some(last_good) = self.last_good_url.borrow().clone() {
+            if failed_url.as_deref() != Some(last_good.as_str()) {
+                self.showing_error_page.set(false);
+                self.web_view.load_uri(&last_good);
+                return;
+            }
+        }
+        if !self.home_url_target.trim().is_empty() {
+            self.showing_error_page.set(false);
+            self.web_view.load_uri(&self.home_url_target);
+        }
+    }
+
+    pub fn retry_failed_load(&self) {
+        if let Some(failed) = self.last_failed_url.borrow().clone() {
+            if !failed.is_empty() && !failed.starts_with("seb-internal://") {
+                self.showing_error_page.set(false);
+                self.web_view.load_uri(&failed);
+                return;
+            }
+        }
+        self.web_view.reload();
+    }
+
     pub fn go_back(&self) {
+        if self.showing_error_page.get() {
+            self.go_back_from_error();
+            return;
+        }
         if self.window_settings.allow_backward_navigation {
             self.web_view.go_back();
         }

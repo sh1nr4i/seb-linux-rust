@@ -216,12 +216,6 @@ progressbar progress {
     padding: 0px 2px;
 }
 
-.seb-toolbar label.seb-toolbar-title {
-    color: black;
-    font-size: 13px;
-    font-weight: 600;
-}
-
 .seb-hairline {
     background-color: #b0b0b0;
     min-height: 1px;
@@ -563,6 +557,39 @@ popover.background.seb-popup.seb-find-popup,
     padding: 6px;
 }
 
+.seb-popup.seb-menu-popup {
+    background-color: #f0f0f0;
+    border: 1px solid gray;
+    border-radius: 0px;
+    padding: 4px;
+    min-width: 244px;
+}
+
+.seb-menu-row {
+    background-color: #f0f0f0;
+    padding: 2px 4px;
+    min-height: 36px;
+}
+
+.seb-popup.seb-download-popup {
+    background-color: #f0f0f0;
+    border: 1px solid gray;
+    border-radius: 0px;
+    padding: 6px;
+    min-width: 260px;
+}
+
+.seb-download-item {
+    background-color: #f0f0f0;
+    border: 1px solid #b0b0b0;
+    padding: 6px 8px;
+}
+
+.seb-download-status {
+    color: #696969;
+    font-size: 11px;
+}
+
 .seb-popup label {
     color: black;
 }
@@ -634,7 +661,8 @@ list row:selected {
 }
 
 tooltip,
-tooltip.background {
+tooltip.background,
+tooltip > box {
     background-color: #f0f0f0;
     background-image: none;
     border: 1px solid gray;
@@ -643,8 +671,89 @@ tooltip.background {
     box-shadow: none;
 }
 
+tooltip > box {
+    border: none;
+    padding: 3px 6px;
+}
+
 tooltip label {
     color: black;
+}
+
+/* Custom in-pane SEB popups (HTML <select> & right-click context menu — zero native GtkMenu) */
+.seb-context-popup,
+.seb-option-popup {
+    background-color: #f0f0f0;
+    background-image: none;
+    border: 1px solid gray;
+    border-radius: 0px;
+    color: black;
+    box-shadow: none;
+    padding: 3px;
+}
+
+button.seb-context-item {
+    background-color: #f0f0f0;
+    background-image: none;
+    color: black;
+    border: 1px solid #f0f0f0;
+    border-radius: 0px;
+    padding: 4px 10px;
+    min-height: 26px;
+    box-shadow: none;
+    text-shadow: none;
+}
+
+button.seb-context-item:hover {
+    background-color: #add8e6;
+    border: 1px solid #1e90ff;
+    color: black;
+}
+
+button.seb-context-item:active {
+    background-color: #87ceeb;
+    border: 1px solid #1e90ff;
+    color: black;
+}
+
+button.seb-context-item:disabled,
+button.seb-context-item:disabled label {
+    color: #696969;
+    background-color: #f0f0f0;
+    border: 1px solid #f0f0f0;
+}
+
+button.seb-context-item.seb-option-selected {
+    background-color: #1e90ff;
+    border: 1px solid #1e90ff;
+    color: #f0f0f0;
+}
+
+button.seb-context-item.seb-option-selected label {
+    color: #f0f0f0;
+    font-weight: 700;
+}
+
+.seb-context-sep {
+    background-color: #b0b0b0;
+    min-height: 1px;
+    margin: 2px 4px;
+}
+
+button.seb-color-swatch {
+    padding: 1px;
+    min-width: 28px;
+    min-height: 24px;
+    background-color: #f0f0f0;
+    background-image: none;
+    border: 1px solid #b0b0b0;
+    border-radius: 0px;
+    box-shadow: none;
+}
+
+button.seb-color-swatch:hover {
+    border: 1px solid #1e90ff;
+    background-color: #add8e6;
 }
 
 menu,
@@ -792,7 +901,7 @@ textview.seb-log-view text {
     font-size: 12px;
 }
 
-/* High-contrast light styling for GTK Print Dialog (Ctrl+P / GtkPrintUnixDialog) */
+/* Fallback light styling for any GTK sub-widgets */
 dialog,
 window.background,
 dialog notebook,
