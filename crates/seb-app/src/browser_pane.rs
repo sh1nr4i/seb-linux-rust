@@ -2807,7 +2807,12 @@ impl BrowserPane {
     }
 
     pub fn close_web_popup(&self) {
-        if let Some((scrim, on_close)) = self.active_web_popup.borrow_mut().take() {
+        let popped = self
+            .active_web_popup
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some((scrim, on_close)) = popped {
             scrim.hide();
             self.web_overlay.remove(&scrim);
             if let Some(cb) = on_close {
@@ -2923,8 +2928,13 @@ impl BrowserPane {
             let m = menu_c.clone();
             let p_c = Rc::clone(self);
             btn.connect_clicked(move |_| {
-                // Remove overlay without triggering cancel-close, then activate item
-                if let Some((scrim, _)) = p_c.active_web_popup.borrow_mut().take() {
+                // Drop RefMut before hiding/removing overlay or activating menu item (which emits `close`).
+                let popped = p_c
+                    .active_web_popup
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut slot| slot.take());
+                if let Some((scrim, _)) = popped {
                     scrim.hide();
                     p_c.web_overlay.remove(&scrim);
                 }
@@ -2953,7 +2963,12 @@ impl BrowserPane {
         let p_weak = Rc::downgrade(self);
         menu.connect_close(move |_| {
             if let Some(p) = p_weak.upgrade() {
-                if let Some((scrim, _)) = p.active_web_popup.borrow_mut().take() {
+                let popped = p
+                    .active_web_popup
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut slot| slot.take());
+                if let Some((scrim, _)) = popped {
                     scrim.hide();
                     p.web_overlay.remove(&scrim);
                 }
@@ -3376,6 +3391,7 @@ impl BrowserPane {
     }
 
     pub fn draw_visible_overlays_onto(&self, cr: &cairo::Context, top_win: &gtk::Window) {
+        top_win.check_resize();
         for ov_widget in [
             &self.find_overlay,
             &self.downloads_overlay,
@@ -3387,6 +3403,18 @@ impl BrowserPane {
                     cr.translate(ox as f64, oy as f64);
                     ov_widget.draw(cr);
                     let _ = cr.restore();
+                }
+            }
+        }
+        if let Ok(popup_slot) = self.active_web_popup.try_borrow() {
+            if let Some((ref scrim, _)) = *popup_slot {
+                if scrim.is_visible() && scrim.is_mapped() {
+                    if let Some((ox, oy)) = scrim.translate_coordinates(top_win, 0, 0) {
+                        let _ = cr.save();
+                        cr.translate(ox as f64, oy as f64);
+                        scrim.draw(cr);
+                        let _ = cr.restore();
+                    }
                 }
             }
         }
@@ -3509,6 +3537,13 @@ impl BrowserPane {
         }
         if self.minimized.get() || !self.root.is_visible() || !self.root.is_mapped() {
             return None;
+        }
+        if let Some(win) = self
+            .root
+            .toplevel()
+            .and_then(|w| w.downcast::<gtk::Window>().ok())
+        {
+            win.check_resize();
         }
         let alloc = self.root.allocation();
         let w = alloc.width();

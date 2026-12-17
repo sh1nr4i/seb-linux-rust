@@ -1956,7 +1956,8 @@ impl SebAppShell {
                     sh.open_pdf_inline(pane_id, &url);
                 }
                 PaneAction::CancelDownload(dl_id) => {
-                    if let Some(dl) = sh.active_download_map.borrow_mut().remove(&dl_id) {
+                    let dl_opt = sh.active_download_map.borrow_mut().remove(&dl_id);
+                    if let Some(dl) = dl_opt {
                         dl.cancel();
                     }
                 }
@@ -2911,15 +2912,18 @@ impl SebAppShell {
             return;
         }
 
-        let mut alloc = self.window.allocation();
-        let w = alloc.width();
-        let h = alloc.height();
-        if w <= 0 || h <= 0 || !self.window.is_visible() {
+        if !self.window.is_visible() || !self.window.is_mapped() {
             return;
         }
-        // Ensure GTK allocation is up-to-date before Cairo draw so GTK never emits
-        // `gtk_widget_draw: assertion '!widget->priv->alloc_needed' failed`.
-        self.window.size_allocate(&mut alloc);
+        // Flush any pending GTK layout allocation on window + all descendants before Cairo draw
+        // so GTK never emits `gtk_widget_draw: assertion '!widget->priv->alloc_needed' failed`.
+        self.window.check_resize();
+        let alloc = self.window.allocation();
+        let w = alloc.width();
+        let h = alloc.height();
+        if w <= 0 || h <= 0 {
+            return;
+        }
         let Ok(mut surface) = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h) else {
             return;
         };
@@ -3071,15 +3075,18 @@ impl SebAppShell {
                     };
 
                     if let Ok(cr) = cairo::Context::new(&surf) {
+                        win_done.check_resize();
                         let snaps = slots_c.borrow();
                         for (i, info) in t_rc.iter().enumerate() {
                             // 1. Draw pane window chrome/frame clipped to workspace (never covering taskbar)
-                            let _ = cr.save();
-                            cr.rectangle(0.0, 0.0, w as f64, ws_clip_h as f64);
-                            cr.clip();
-                            cr.translate(info.px as f64, info.py as f64);
-                            info.pane.root.draw(&cr);
-                            let _ = cr.restore();
+                            if info.pane.root.is_visible() && info.pane.root.is_mapped() {
+                                let _ = cr.save();
+                                cr.rectangle(0.0, 0.0, w as f64, ws_clip_h as f64);
+                                cr.clip();
+                                cr.translate(info.px as f64, info.py as f64);
+                                info.pane.root.draw(&cr);
+                                let _ = cr.restore();
+                            }
 
                             // 2. Composite this pane's WebView snapshot with HiDPI scale fitting
                             if let Some(ref wv_surf) = snaps[i] {
