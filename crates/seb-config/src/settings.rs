@@ -4,7 +4,7 @@ use seb_security::VersionRestriction;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const SEB_APPLICATION_VERSION: &str = "0.6.4";
+pub const SEB_APPLICATION_VERSION: &str = "0.6.5";
 pub const SEB_COMPATIBILITY_VERSION: &str = "3.10.2";
 pub const SEB_COMPATIBILITY_BUILD_VERSION: &str = "3.10.2.0";
 
@@ -141,12 +141,46 @@ pub struct ProxyConfiguration {
     pub password: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ZoomMode {
+    #[default]
+    Page,
+    Text,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ChooseFileToUploadPolicy {
+    #[default]
+    Manually,
+    AttemptSameFile,
+    ManuallyIfNotFound,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdditionalResource {
+    pub title: String,
+    pub url: String,
+    pub auto_open: bool,
+    pub show_button: bool,
+    pub icon_data: Vec<u8>,
+    pub resource_data: Vec<u8>,
+    pub resource_data_filename: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmbeddedTlsCertificate {
+    pub name: String,
+    pub der_bytes: Vec<u8>,
+    pub cert_type: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProxySettings {
     pub policy: ProxyPolicy,
     pub auto_configure: bool,
     pub auto_configure_url: String,
     pub auto_detect: bool,
+    pub exclude_simple_hostnames: bool,
     pub bypass_list: Vec<String>,
     pub proxies: Vec<ProxyConfiguration>,
 }
@@ -292,17 +326,24 @@ pub struct FilterSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserSettings {
+    pub additional_resources: Vec<AdditionalResource>,
     pub additional_window: WindowSettings,
     pub allow_configuration_downloads: bool,
     pub allow_custom_down_upload_location: bool,
     pub allow_downloads: bool,
     pub allow_find: bool,
     pub allow_page_zoom: bool,
+    pub allow_text_zoom: bool,
+    pub zoom_mode: ZoomMode,
     pub allow_pdf_reader: bool,
     pub allow_pdf_reader_toolbar: bool,
     pub allow_print: bool,
     pub allow_spell_checking: bool,
     pub allow_uploads: bool,
+    pub background_open_seb_config: bool,
+    pub block_popup_windows: bool,
+    pub browser_url_salt: bool,
+    pub choose_file_to_upload_policy: ChooseFileToUploadPolicy,
     pub configuration_key: String,
     pub custom_browser_exam_key: String,
     pub custom_user_agent: String,
@@ -311,8 +352,10 @@ pub struct BrowserSettings {
     pub delete_cookies_on_startup: bool,
     pub down_upload_directory: String,
     pub enable_browser: bool,
+    pub enable_javascript: bool,
     pub exam_key_salt: Vec<u8>,
     pub filter: FilterSettings,
+    pub hide_toolbar: bool,
     pub home_navigation_message: String,
     pub home_navigation_requires_password: bool,
     pub home_password_hash: String,
@@ -320,11 +363,17 @@ pub struct BrowserSettings {
     pub main_window: WindowSettings,
     pub media_capture_camera: bool,
     pub media_capture_microphone: bool,
+    pub open_downloads: bool,
+    pub osk_behavior: i64,
     pub popup_policy: PopupPolicy,
+    pub script_popup_policy: Option<PopupPolicy>,
     pub proxy: ProxySettings,
     pub confirm_quit_url: bool,
     pub quit_url: String,
+    pub referer_filter: bool,
+    pub remove_local_storage: bool,
     pub reset_on_quit_url: bool,
+    pub screen_keyboard: bool,
     pub send_browser_exam_key: bool,
     pub send_configuration_key: bool,
     pub show_file_system_element_path: bool,
@@ -337,6 +386,7 @@ pub struct BrowserSettings {
     pub use_temporary_down_upload_directory: bool,
     pub user_agent_mode: UserAgentMode,
     pub user_agent_suffix: String,
+    pub window_title_suffix: String,
 }
 
 impl Default for BrowserSettings {
@@ -353,17 +403,24 @@ impl Default for BrowserSettings {
         additional_window.allow_forward_navigation = true;
 
         Self {
+            additional_resources: Vec::new(),
             additional_window,
             allow_configuration_downloads: true,
             allow_custom_down_upload_location: false,
             allow_downloads: true,
             allow_find: true,
             allow_page_zoom: true,
+            allow_text_zoom: true,
+            zoom_mode: ZoomMode::Page,
             allow_pdf_reader: true,
             allow_pdf_reader_toolbar: false,
             allow_print: false,
             allow_spell_checking: false,
             allow_uploads: false,
+            background_open_seb_config: false,
+            block_popup_windows: false,
+            browser_url_salt: true,
+            choose_file_to_upload_policy: ChooseFileToUploadPolicy::Manually,
             configuration_key: String::new(),
             custom_browser_exam_key: String::new(),
             custom_user_agent: String::new(),
@@ -372,8 +429,10 @@ impl Default for BrowserSettings {
             delete_cookies_on_startup: true,
             down_upload_directory: String::new(),
             enable_browser: true,
+            enable_javascript: true,
             exam_key_salt: Vec::new(),
             filter: FilterSettings::default(),
+            hide_toolbar: false,
             home_navigation_message: String::new(),
             home_navigation_requires_password: false,
             home_password_hash: String::new(),
@@ -381,11 +440,17 @@ impl Default for BrowserSettings {
             main_window,
             media_capture_camera: false,
             media_capture_microphone: false,
+            open_downloads: false,
+            osk_behavior: 0,
             popup_policy: PopupPolicy::Allow,
+            script_popup_policy: None,
             proxy: ProxySettings::default(),
             confirm_quit_url: false,
             quit_url: String::new(),
+            referer_filter: false,
+            remove_local_storage: false,
             reset_on_quit_url: false,
+            screen_keyboard: false,
             send_browser_exam_key: false,
             send_configuration_key: false,
             show_file_system_element_path: true,
@@ -398,6 +463,7 @@ impl Default for BrowserSettings {
             use_temporary_down_upload_directory: false,
             user_agent_mode: UserAgentMode::Default,
             user_agent_suffix: String::new(),
+            window_title_suffix: String::new(),
         }
     }
 }
@@ -440,6 +506,7 @@ pub struct AudioSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DisplaySettings {
+    pub allow_display_mirroring: bool,
     pub allowed_displays: i32,
     pub always_on: bool,
     pub ignore_error: bool,
@@ -449,6 +516,7 @@ pub struct DisplaySettings {
 impl Default for DisplaySettings {
     fn default() -> Self {
         Self {
+            allow_display_mirroring: false,
             allowed_displays: 1,
             always_on: true,
             ignore_error: false,
@@ -482,6 +550,10 @@ pub struct KeyboardSettings {
     pub allow_injected: bool,
     pub allow_print_screen: bool,
     pub allow_system_key: bool,
+    pub ignore_exit_keys: bool,
+    pub exit_key_1: Option<i64>,
+    pub exit_key_2: Option<i64>,
+    pub exit_key_3: Option<i64>,
 }
 
 impl Default for KeyboardSettings {
@@ -510,6 +582,10 @@ impl Default for KeyboardSettings {
             allow_injected: false,
             allow_print_screen: false,
             allow_system_key: false,
+            ignore_exit_keys: false,
+            exit_key_1: None,
+            exit_key_2: None,
+            exit_key_3: None,
         }
     }
 }
@@ -518,6 +594,7 @@ impl Default for KeyboardSettings {
 pub struct MouseSettings {
     pub allow_middle_button: bool,
     pub allow_right_button: bool,
+    pub enable_alt_mouse_wheel: bool,
 }
 
 impl Default for MouseSettings {
@@ -525,6 +602,7 @@ impl Default for MouseSettings {
         Self {
             allow_middle_button: false,
             allow_right_button: true,
+            enable_alt_mouse_wheel: true,
         }
     }
 }
@@ -618,7 +696,10 @@ pub struct SecuritySettings {
     pub allow_window_capture: bool,
     pub clipboard_policy: ClipboardPolicy,
     pub disable_session_change_lock_screen: bool,
+    pub embedded_tls_certificates: Vec<EmbeddedTlsCertificate>,
     pub kiosk_mode: KioskMode,
+    pub monitor_processes: bool,
+    pub pin_embedded_certificates: bool,
     pub quit_password_hash: String,
     pub reconfiguration_url: String,
     pub verify_cursor_configuration: bool,
@@ -638,7 +719,10 @@ impl Default for SecuritySettings {
             allow_window_capture: true,
             clipboard_policy: ClipboardPolicy::Allow,
             disable_session_change_lock_screen: false,
+            embedded_tls_certificates: Vec::new(),
             kiosk_mode: KioskMode::None,
+            monitor_processes: true,
+            pin_embedded_certificates: false,
             quit_password_hash: String::new(),
             reconfiguration_url: String::new(),
             verify_cursor_configuration: false,
@@ -716,6 +800,7 @@ impl Default for ActionCenterSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskbarSettings {
     pub enable_taskbar: bool,
+    pub height: i32,
     pub show_application_info: bool,
     pub show_application_log: bool,
     pub show_audio: bool,
@@ -729,6 +814,7 @@ impl Default for TaskbarSettings {
     fn default() -> Self {
         Self {
             enable_taskbar: true,
+            height: 40,
             show_application_info: false,
             show_application_log: false,
             show_audio: false,
@@ -756,6 +842,7 @@ impl Default for LockScreenSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserInterfaceSettings {
     pub action_center: ActionCenterSettings,
+    pub enable_touch_exit: bool,
     pub lock_screen: LockScreenSettings,
     pub mode: UserInterfaceMode,
     pub taskbar: TaskbarSettings,
@@ -765,6 +852,7 @@ impl Default for UserInterfaceSettings {
     fn default() -> Self {
         Self {
             action_center: ActionCenterSettings::default(),
+            enable_touch_exit: false,
             lock_screen: LockScreenSettings::default(),
             mode: UserInterfaceMode::Desktop,
             taskbar: TaskbarSettings::default(),
@@ -778,9 +866,11 @@ pub struct AppSettings {
     pub audio: AudioSettings,
     pub browser: BrowserSettings,
     pub configuration_mode: ConfigurationMode,
+    pub enable_logging: bool,
     pub keep_client_config_encryption: bool,
     pub display: DisplaySettings,
     pub keyboard: KeyboardSettings,
+    pub log_directory: String,
     pub log_level: LogLevel,
     pub mouse: MouseSettings,
     pub power_supply: PowerSupplySettings,
@@ -800,9 +890,11 @@ impl Default for AppSettings {
             audio: AudioSettings::default(),
             browser: BrowserSettings::default(),
             configuration_mode: ConfigurationMode::Exam,
+            enable_logging: false,
             keep_client_config_encryption: false,
             display: DisplaySettings::default(),
             keyboard: KeyboardSettings::default(),
+            log_directory: String::new(),
             log_level: LogLevel::Debug,
             mouse: MouseSettings::default(),
             power_supply: PowerSupplySettings::default(),

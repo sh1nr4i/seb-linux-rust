@@ -746,6 +746,19 @@ fn map_plist_entries(e: &[(String, SebValue)], s: &mut AppSettings) {
     }
 
     // General & System
+    if let Some(v) = get_bool(e, "enableLogging") {
+        s.enable_logging = v;
+    }
+    if let Some(v) = get_str(e, "logDirectoryOSX") {
+        if !v.trim().is_empty() && !v.contains(":\\") {
+            s.log_directory = v;
+        }
+    }
+    if let Some(v) = get_str(e, "logDirectoryWin") {
+        if !v.trim().is_empty() && s.log_directory.is_empty() && !v.contains(":\\") {
+            s.log_directory = v;
+        }
+    }
     if let Some(v) = get_i64(e, "logLevel") {
         s.log_level = match v {
             0 => LogLevel::Error,
@@ -804,14 +817,31 @@ fn map_plist_entries(e: &[(String, SebValue)], s: &mut AppSettings) {
         s.browser.send_browser_exam_key = v;
         s.browser.send_configuration_key = v;
     }
+    if let Some(v) = get_str(e, "browserExamKey") {
+        if !v.trim().is_empty() {
+            s.browser.custom_browser_exam_key = v.trim().to_string();
+        }
+    }
+    if let Some(v) = get_bool(e, "browserURLSalt") {
+        s.browser.browser_url_salt = v;
+    }
     if let Some(salt) = get_bytes(e, "examKeySalt") {
         s.browser.exam_key_salt = salt;
     }
     if let Some(v) = get_bool(e, "downloadAndOpenSebConfig") {
         s.browser.allow_configuration_downloads = v;
     }
+    if let Some(v) = get_bool(e, "backgroundOpenSEBConfig") {
+        s.browser.background_open_seb_config = v;
+    }
+    if let Some(v) = get_bool(e, "allowVideoCapture") {
+        s.browser.media_capture_camera = v;
+    }
     if let Some(v) = get_bool(e, "browserMediaCaptureCamera") {
         s.browser.media_capture_camera = v;
+    }
+    if let Some(v) = get_bool(e, "allowAudioCapture") {
+        s.browser.media_capture_microphone = v;
     }
     if let Some(v) = get_bool(e, "browserMediaCaptureMicrophone") {
         s.browser.media_capture_microphone = v;
@@ -819,8 +849,18 @@ fn map_plist_entries(e: &[(String, SebValue)], s: &mut AppSettings) {
     if let Some(v) = get_bool(e, "allowDownloads") {
         s.browser.allow_downloads = v;
     }
+    if let Some(v) = get_bool(e, "openDownloads") {
+        s.browser.open_downloads = v;
+    }
     if let Some(v) = get_bool(e, "allowUploads") {
         s.browser.allow_uploads = v;
+    }
+    if let Some(v) = get_i64(e, "chooseFileToUploadPolicy") {
+        s.browser.choose_file_to_upload_policy = match v {
+            1 => ChooseFileToUploadPolicy::AttemptSameFile,
+            2 => ChooseFileToUploadPolicy::ManuallyIfNotFound,
+            _ => ChooseFileToUploadPolicy::Manually,
+        };
     }
     if let Some(v) = get_bool(e, "allowCustomDownUploadLocation") {
         s.browser.allow_custom_down_upload_location = v;
@@ -828,8 +868,15 @@ fn map_plist_entries(e: &[(String, SebValue)], s: &mut AppSettings) {
     if let Some(v) = get_bool(e, "useTemporaryDownUploadDirectory") {
         s.browser.use_temporary_down_upload_directory = v;
     }
+    if let Some(v) = get_str(e, "downloadDirectoryOSX") {
+        if !v.trim().is_empty() && !v.contains(":\\") {
+            s.browser.down_upload_directory = v;
+        }
+    }
     if let Some(v) = get_str(e, "downloadDirectoryWin") {
-        s.browser.down_upload_directory = v;
+        if !v.trim().is_empty() && (s.browser.down_upload_directory.is_empty() || !v.contains(":\\")) {
+            s.browser.down_upload_directory = v;
+        }
     }
     if let Some(v) = get_bool(e, "browserShowFileSystemElementPath") {
         s.browser.show_file_system_element_path = v;
@@ -840,7 +887,41 @@ fn map_plist_entries(e: &[(String, SebValue)], s: &mut AppSettings) {
     if let Some(v) = get_bool(e, "enableZoomPage") {
         s.browser.allow_page_zoom = v;
     }
-    // Fixed parity: downloadPDFFiles -> !allow_pdf_reader, allowPDFReaderToolbar -> separate field
+    if let Some(v) = get_bool(e, "enableZoomText") {
+        s.browser.allow_text_zoom = v;
+    }
+    if let Some(v) = get_i64(e, "zoomMode") {
+        s.browser.zoom_mode = if v == 1 {
+            ZoomMode::Text
+        } else {
+            ZoomMode::Page
+        };
+    }
+    if let Some(v) = get_bool(e, "enableJavaScript") {
+        s.browser.enable_javascript = v;
+    }
+    if let Some(v) = get_bool(e, "blockPopUpWindows") {
+        s.browser.block_popup_windows = v;
+    }
+    if let Some(v) = get_bool(e, "removeLocalStorage") {
+        s.browser.remove_local_storage = v;
+    }
+    if let Some(v) = get_str(e, "browserWindowTitleSuffix") {
+        s.browser.window_title_suffix = v.trim().to_string();
+    }
+    if let Some(v) = get_bool(e, "hideBrowserWindowToolbar") {
+        s.browser.hide_toolbar = v;
+    }
+    if let Some(v) = get_bool(e, "browserScreenKeyboard") {
+        s.browser.screen_keyboard = v;
+    }
+    if let Some(v) = get_i64(e, "oskBehavior") {
+        s.browser.osk_behavior = v;
+    }
+    // Fixed parity: downloadPDFFiles -> !allow_pdf_reader, allowPDFPlugIn alias, allowPDFReaderToolbar -> separate field
+    if let Some(v) = get_bool(e, "allowPDFPlugIn") {
+        s.browser.allow_pdf_reader = v;
+    }
     if let Some(v) = get_bool(e, "downloadPDFFiles") {
         s.browser.allow_pdf_reader = !v;
     }
@@ -896,6 +977,21 @@ fn map_plist_entries(e: &[(String, SebValue)], s: &mut AppSettings) {
         if let Some(v) = get_str(e, "browserUserAgentWinDesktopModeCustom") {
             if !v.trim().is_empty() {
                 s.browser.custom_user_agent = v;
+            }
+        }
+        if !s.browser.use_custom_user_agent {
+            if let Some(v) = get_i64(e, "browserUserAgentMac") {
+                if v == 1 {
+                    s.browser.use_custom_user_agent = true;
+                    s.browser.user_agent_mode = UserAgentMode::Custom;
+                }
+            }
+        }
+        if s.browser.custom_user_agent.is_empty() {
+            if let Some(v) = get_str(e, "browserUserAgentMacCustom") {
+                if !v.trim().is_empty() {
+                    s.browser.custom_user_agent = v;
+                }
             }
         }
     }
@@ -984,6 +1080,49 @@ fn map_plist_entries(e: &[(String, SebValue)], s: &mut AppSettings) {
             _ => PopupPolicy::Allow,
         };
     }
+    if let Some(policy) = get_i64(e, "newBrowserWindowByScriptPolicy") {
+        let block_foreign = get_bool(e, "newBrowserWindowByScriptBlockForeign").unwrap_or(false);
+        s.browser.script_popup_policy = Some(match (policy, block_foreign) {
+            (0, _) => PopupPolicy::Block,
+            (1, true) => PopupPolicy::AllowSameHostAndWindow,
+            (1, false) => PopupPolicy::AllowSameWindow,
+            (2, true) => PopupPolicy::AllowSameHost,
+            (2, false) => PopupPolicy::Allow,
+            _ => PopupPolicy::Allow,
+        });
+    }
+
+    // Additional resources (embedded or linked extra exam resources)
+    if let Some(SebValue::List(items)) = find_val(e, "additionalResources") {
+        s.browser.additional_resources.clear();
+        for item in items {
+            if let SebValue::Map(m) = item {
+                if !get_bool(m, "active").unwrap_or(true) {
+                    continue;
+                }
+                let url = get_str(m, "url")
+                    .or_else(|| get_str(m, "linkURL"))
+                    .unwrap_or_default();
+                let res_data = get_bytes(m, "resourceData").unwrap_or_default();
+                if url.trim().is_empty() && res_data.is_empty() {
+                    continue;
+                }
+                let title = get_str(m, "title")
+                    .or_else(|| get_str(m, "name"))
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| url.clone());
+                s.browser.additional_resources.push(AdditionalResource {
+                    title,
+                    url,
+                    auto_open: get_bool(m, "autoOpen").unwrap_or(false),
+                    show_button: get_bool(m, "showButton").unwrap_or(true),
+                    icon_data: get_bytes(m, "iconData").unwrap_or_default(),
+                    resource_data: res_data,
+                    resource_data_filename: get_str(m, "resourceDataFilename").unwrap_or_default(),
+                });
+            }
+        }
+    }
 
     // Proxy settings (100% parity with browser_data_mapper.cpp:97-116)
     if let Some(v) = get_i64(e, "proxySettingsPolicy") {
@@ -1002,6 +1141,9 @@ fn map_plist_entries(e: &[(String, SebValue)], s: &mut AppSettings) {
         }
         if let Some(v) = get_bool(pm, "AutoDiscoveryEnabled") {
             s.browser.proxy.auto_detect = v;
+        }
+        if let Some(v) = get_bool(pm, "ExcludeSimpleHostnames") {
+            s.browser.proxy.exclude_simple_hostnames = v;
         }
         if let Some(SebValue::List(list)) = find_val(pm, "ExceptionsList") {
             s.browser.proxy.bypass_list = list
@@ -1065,12 +1207,21 @@ fn map_plist_entries(e: &[(String, SebValue)], s: &mut AppSettings) {
         }
     }
 
-    // URL Filter (fixed: ProcessContentRequests = processMain && processContent)
+    // URL Filter (fixed: ProcessContentRequests = processMain && processContent + legacy aliases)
+    if let Some(v) = get_bool(e, "enableURLFilter") {
+        s.browser.filter.process_main_requests = v;
+    }
     if let Some(v) = get_bool(e, "URLFilterEnable") {
         s.browser.filter.process_main_requests = v;
     }
+    if let Some(v) = get_bool(e, "enableURLContentFilter") {
+        s.browser.filter.process_content_requests = s.browser.filter.process_main_requests && v;
+    }
     if let Some(v) = get_bool(e, "URLFilterEnableContentFilter") {
         s.browser.filter.process_content_requests = s.browser.filter.process_main_requests && v;
+    }
+    if let Some(v) = get_bool(e, "refererFilter") {
+        s.browser.referer_filter = v;
     }
     if let Some(SebValue::List(items)) = find_val(e, "URLFilterRules") {
         s.browser.filter.rules.clear();
@@ -1090,6 +1241,30 @@ fn map_plist_entries(e: &[(String, SebValue)], s: &mut AppSettings) {
                     expression: expr,
                     is_regex,
                     allow,
+                });
+            }
+        }
+    }
+    // Legacy semicolon-separated whitelistURLFilter / blacklistURLFilter support
+    if s.browser.filter.rules.is_empty() {
+        let is_regex = get_bool(e, "urlFilterRegex").unwrap_or(false);
+        if let Some(wl) = get_str(e, "whitelistURLFilter") {
+            for expr in wl.split(';').map(str::trim).filter(|x| !x.is_empty()) {
+                s.browser.filter.rules.push(FilterRuleConfig {
+                    active: true,
+                    expression: expr.to_string(),
+                    is_regex,
+                    allow: true,
+                });
+            }
+        }
+        if let Some(bl) = get_str(e, "blacklistURLFilter") {
+            for expr in bl.split(';').map(str::trim).filter(|x| !x.is_empty()) {
+                s.browser.filter.rules.push(FilterRuleConfig {
+                    active: true,
+                    expression: expr.to_string(),
+                    is_regex,
+                    allow: false,
                 });
             }
         }
@@ -1135,6 +1310,38 @@ fn map_plist_entries(e: &[(String, SebValue)], s: &mut AppSettings) {
     }
     if let Some(v) = get_bool(e, "enableSessionVerification") {
         s.security.verify_session_integrity = v;
+    }
+    if let Some(v) = get_bool(e, "monitorProcesses") {
+        s.security.monitor_processes = v;
+    }
+    if let Some(v) = get_bool(e, "pinEmbeddedCertificates") {
+        s.security.pin_embedded_certificates = v;
+    }
+    // Extract in-memory TLS CA / Server certificates (type == 0 or 2; type == 1 is PKCS#12 identity)
+    if let Some(SebValue::List(certs)) = find_val(e, "embeddedCertificates") {
+        s.security.embedded_tls_certificates.clear();
+        for item in certs {
+            if let SebValue::Map(m) = item {
+                let ctype = get_i64(m, "type").unwrap_or(0);
+                if ctype == 1 {
+                    continue;
+                }
+                let raw_der = get_bytes(m, "certificateData")
+                    .or_else(|| {
+                        get_str(m, "certificateDataBase64")
+                            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok())
+                    });
+                if let Some(der_bytes) = raw_der {
+                    if !der_bytes.is_empty() {
+                        s.security.embedded_tls_certificates.push(EmbeddedTlsCertificate {
+                            name: get_str(m, "name").unwrap_or_default(),
+                            der_bytes,
+                            cert_type: ctype,
+                        });
+                    }
+                }
+            }
+        }
     }
     if let Some(v) = get_i64(e, "clipboardPolicy") {
         s.security.clipboard_policy = match v {
@@ -1379,8 +1586,23 @@ fn map_plist_entries(e: &[(String, SebValue)], s: &mut AppSettings) {
     if let Some(v) = get_bool(e, "allowedDisplayBuiltinEnforce") {
         s.display.internal_display_only = v;
     }
+    if let Some(v) = get_bool(e, "allowDisplayMirroring") {
+        s.display.allow_display_mirroring = v;
+    }
 
-    // Keyboard & Mouse (including ALL F1..F12 + enableInjected!)
+    // Keyboard & Mouse (including ALL F1..F12 + enableInjected + exitKey1..3!)
+    if let Some(v) = get_bool(e, "ignoreExitKeys") {
+        s.keyboard.ignore_exit_keys = v;
+    }
+    if let Some(v) = get_i64(e, "exitKey1") {
+        s.keyboard.exit_key_1 = Some(v);
+    }
+    if let Some(v) = get_i64(e, "exitKey2") {
+        s.keyboard.exit_key_2 = Some(v);
+    }
+    if let Some(v) = get_i64(e, "exitKey3") {
+        s.keyboard.exit_key_3 = Some(v);
+    }
     if let Some(v) = get_bool(e, "enableAltTab") {
         s.keyboard.allow_alt_tab = v;
     }
@@ -1447,6 +1669,9 @@ fn map_plist_entries(e: &[(String, SebValue)], s: &mut AppSettings) {
     if let Some(v) = get_bool(e, "enableMiddleMouse") {
         s.mouse.allow_middle_button = v;
     }
+    if let Some(v) = get_bool(e, "enableAltMouseWheel") {
+        s.mouse.enable_alt_mouse_wheel = v;
+    }
 
     // Power Supply thresholds
     if let Some(v) = get_f64(e, "batteryChargeThresholdCritical") {
@@ -1463,6 +1688,12 @@ fn map_plist_entries(e: &[(String, SebValue)], s: &mut AppSettings) {
     // User Interface
     if let Some(v) = get_bool(e, "showTaskBar") {
         s.user_interface.taskbar.enable_taskbar = v;
+    }
+    if let Some(v) = get_i64(e, "taskBarHeight") {
+        s.user_interface.taskbar.height = (v as i32).clamp(28, 80);
+    }
+    if let Some(v) = get_bool(e, "enableTouchExit") {
+        s.user_interface.enable_touch_exit = v;
     }
     if let Some(v) = get_bool(e, "showSideMenu") {
         s.user_interface.action_center.enable_action_center = v;
@@ -1754,5 +1985,351 @@ fn parse_json_settings(source: &[u8]) -> LoadedConfiguration {
         used_password_hash: None,
         redirect_url: None,
         message: String::new(),
+    }
+}
+
+// =========================================================================
+// CLI Utilities: Generate / Patch / Inspect `.seb` Configurations (Non-UI)
+// =========================================================================
+
+fn parse_cli_seb_value(raw: &str) -> SebValue {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("true") {
+        return SebValue::Bool(true);
+    }
+    if trimmed.eq_ignore_ascii_case("false") {
+        return SebValue::Bool(false);
+    }
+    if let Ok(i) = trimmed.parse::<i64>() {
+        return SebValue::Int(i);
+    }
+    if trimmed.contains('.') {
+        if let Ok(f) = trimmed.parse::<f64>() {
+            if f.is_finite() {
+                return SebValue::Float(f);
+            }
+        }
+    }
+    SebValue::String(raw.to_string())
+}
+
+/// Builds a `SebValue::Map` plist from CLI `--set key=value` pairs (optionally merging onto an existing map).
+pub fn build_seb_plist_from_pairs(
+    base: Option<SebValue>,
+    pairs: &[(String, String)],
+) -> Result<SebValue, String> {
+    let mut entries = match base {
+        Some(SebValue::Map(m)) => m,
+        Some(_) => return Err("Base SEB configuration root is not a dictionary.".to_string()),
+        None => Vec::new(),
+    };
+
+    for (key, val_str) in pairs {
+        let k = key.trim();
+        if k.is_empty() {
+            return Err("Empty configuration key in --set.".to_string());
+        }
+        let val = parse_cli_seb_value(val_str);
+        if let Some(existing) = entries.iter_mut().find(|(ek, _)| ek == k) {
+            existing.1 = val;
+        } else {
+            entries.push((k.to_string(), val));
+        }
+    }
+
+    let root = SebValue::Map(entries);
+    if !validate_plist_data(&root) {
+        return Err("Generated SEB configuration failed validation (check password hashes / syntax).".to_string());
+    }
+    Ok(root)
+}
+
+/// Writes a `.seb` file from CLI `--set key=value` pairs (plain `plnd` or password-encrypted `pswd`),
+/// returning the parsed & validated `AppSettings`.
+pub fn write_seb_config_file(
+    path: &Path,
+    pairs: &[(String, String)],
+    password: Option<&str>,
+) -> Result<AppSettings, String> {
+    let base = if path.exists() {
+        let bytes = fs::read(path).map_err(|e| format!("Failed reading existing file: {e}"))?;
+        let loaded = load_from_bytes(&bytes, password, false);
+        if loaded.status == LoadStatus::Success {
+            loaded.parsed_plist
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let root = build_seb_plist_from_pairs(base, pairs)?;
+    let binary = match password {
+        Some(pw) if !pw.is_empty() => serialize_binary_password(&root, pw, false)
+            .ok_or_else(|| "Failed to encrypt generated .seb configuration.".to_string())?,
+        _ => serialize_binary_plain(&root)
+            .ok_or_else(|| "Failed to serialize generated .seb configuration.".to_string())?,
+    };
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating output directory: {e}"))?;
+        }
+    }
+    fs::write(path, &binary).map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
+
+    let loaded = build_settings_from_plist(&root, Some(binary), None);
+    if loaded.status != LoadStatus::Success {
+        return Err(loaded.message);
+    }
+    Ok(loaded.settings)
+}
+
+/// Formats a concise, human-readable summary of a loaded SEB configuration for `--check-config`.
+pub fn format_config_summary(settings: &AppSettings, bek: &str) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("Start URL          : {}", settings.browser.start_url));
+    lines.push(format!("Session Mode       : {:?}", settings.session_mode));
+    lines.push(format!("Config Mode        : {:?}", settings.configuration_mode));
+    lines.push(format!("Config Key (CK)    : {}", settings.browser.configuration_key));
+    lines.push(format!(
+        "Browser Exam Key   : {}",
+        if bek.is_empty() { "(none)" } else { bek }
+    ));
+    lines.push(format!(
+        "Send CK / BEK      : {} / {} (urlSalt={})",
+        settings.browser.send_configuration_key,
+        settings.browser.send_browser_exam_key,
+        settings.browser.browser_url_salt
+    ));
+    lines.push(format!(
+        "Main Window        : toolbar={} hideToolbar={} addrBar={} reload={} showReload={} urlPolicy={:?} allowMin={} titleSuffix={:?}",
+        settings.browser.main_window.show_toolbar,
+        settings.browser.hide_toolbar,
+        settings.browser.main_window.allow_address_bar,
+        settings.browser.main_window.allow_reloading,
+        settings.browser.main_window.show_reload_button,
+        settings.browser.main_window.url_policy,
+        settings.browser.main_window.allow_minimize,
+        settings.browser.window_title_suffix
+    ));
+    lines.push(format!(
+        "Browser Flags      : js={} blockPopups={} popupPolicy={:?} scriptPopupPolicy={:?} pageZoom={} textZoom={} zoomMode={:?} find={} print={} devTools={}",
+        settings.browser.enable_javascript,
+        settings.browser.block_popup_windows,
+        settings.browser.popup_policy,
+        settings.browser.script_popup_policy,
+        settings.browser.allow_page_zoom,
+        settings.browser.allow_text_zoom,
+        settings.browser.zoom_mode,
+        settings.browser.allow_find,
+        settings.browser.allow_print,
+        settings.browser.main_window.allow_developer_console
+    ));
+    lines.push(format!(
+        "Downloads/Uploads  : downloads={} openDownloads={} uploads={} uploadPolicy={:?} customLoc={} showPath={} pdfReader={}",
+        settings.browser.allow_downloads,
+        settings.browser.open_downloads,
+        settings.browser.allow_uploads,
+        settings.browser.choose_file_to_upload_policy,
+        settings.browser.allow_custom_down_upload_location,
+        settings.browser.show_file_system_element_path,
+        settings.browser.allow_pdf_reader
+    ));
+    lines.push(format!(
+        "Media / Storage    : camera={} mic={} clearCookiesStart={} clearCookiesEnd={} removeLocalStorage={}",
+        settings.browser.media_capture_camera,
+        settings.browser.media_capture_microphone,
+        settings.browser.delete_cookies_on_startup,
+        settings.browser.delete_cookies_on_shutdown,
+        settings.browser.remove_local_storage
+    ));
+    lines.push(format!(
+        "URL Filter         : main={} content={} referer={} rules={}",
+        settings.browser.filter.process_main_requests,
+        settings.browser.filter.process_content_requests,
+        settings.browser.referer_filter,
+        settings.browser.filter.rules.len()
+    ));
+    lines.push(format!(
+        "UI / Taskbar       : mode={:?} taskbar={} height={}px actionCenter={} verificator={} additionalResources={}",
+        settings.user_interface.mode,
+        settings.user_interface.taskbar.enable_taskbar,
+        settings.user_interface.taskbar.height,
+        settings.user_interface.action_center.enable_action_center,
+        settings.user_interface.taskbar.show_verificator,
+        settings.browser.additional_resources.len()
+    ));
+    lines.push(format!(
+        "Security / Logging : allowQuit={} ignoreExitKeys={} monitorProcesses={} embeddedTlsCerts={} pinCerts={} logging={} logLevel={:?} clipboard={:?}",
+        settings.security.allow_termination,
+        settings.keyboard.ignore_exit_keys,
+        settings.security.monitor_processes,
+        settings.security.embedded_tls_certificates.len(),
+        settings.security.pin_embedded_certificates,
+        settings.enable_logging,
+        settings.log_level,
+        settings.security.clipboard_policy
+    ));
+    lines.push(format!(
+        "Proctoring / Apps  : screenProctoring={} disclaimer={} blacklist={} whitelist={}",
+        settings.proctoring.screen_proctoring.enabled,
+        settings.proctoring.show_disclaimer,
+        settings.applications.blacklist.len(),
+        settings.applications.whitelist.len()
+    ));
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_new_seb_flags_and_preserves_clipboard_allow() {
+        let cert_b64 = base64::engine::general_purpose::STANDARD.encode(b"\x30\x82\x01\x0aTESTCA");
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>startURL</key><string>https://lms.example.edu/exam</string>
+  <key>enableJavaScript</key><false/>
+  <key>blockPopUpWindows</key><true/>
+  <key>removeLocalStorage</key><true/>
+  <key>browserExamKey</key><string>deadbeef1234</string>
+  <key>browserURLSalt</key><false/>
+  <key>allowVideoCapture</key><true/>
+  <key>allowAudioCapture</key><true/>
+  <key>enableZoomText</key><true/>
+  <key>zoomMode</key><integer>1</integer>
+  <key>browserWindowTitleSuffix</key><string>ExamMode</string>
+  <key>hideBrowserWindowToolbar</key><true/>
+  <key>taskBarHeight</key><integer>48</integer>
+  <key>openDownloads</key><true/>
+  <key>chooseFileToUploadPolicy</key><integer>2</integer>
+  <key>enableURLFilter</key><true/>
+  <key>whitelistURLFilter</key><string>https://lms.example.edu/*;https://cdn.example.org/*</string>
+  <key>blacklistURLFilter</key><string>https://blocked.example.org/*</string>
+  <key>refererFilter</key><true/>
+  <key>ignoreExitKeys</key><true/>
+  <key>exitKey1</key><integer>1</integer>
+  <key>exitKey2</key><integer>2</integer>
+  <key>exitKey3</key><integer>3</integer>
+  <key>monitorProcesses</key><false/>
+  <key>enableAltMouseWheel</key><false/>
+  <key>allowDisplayMirroring</key><true/>
+  <key>enableTouchExit</key><true/>
+  <key>enableLogging</key><true/>
+  <key>clipboardPolicy</key><integer>1</integer>
+  <key>pinEmbeddedCertificates</key><true/>
+  <key>embeddedCertificates</key>
+  <array>
+    <dict>
+      <key>type</key><integer>0</integer>
+      <key>name</key><string>CampusCA</string>
+      <key>certificateData</key><data>{cert_b64}</data>
+    </dict>
+  </array>
+  <key>additionalResources</key>
+  <array>
+    <dict>
+      <key>title</key><string>Formula Sheet</string>
+      <key>url</key><string>https://lms.example.edu/formulas</string>
+      <key>autoOpen</key><true/>
+      <key>showButton</key><true/>
+    </dict>
+  </array>
+  <key>proxies</key>
+  <dict>
+    <key>ExcludeSimpleHostnames</key><true/>
+  </dict>
+</dict>
+</plist>"#
+        );
+
+        let loaded = load_from_bytes(xml.as_bytes(), None, false);
+        assert_eq!(loaded.status, LoadStatus::Success);
+        let s = loaded.settings;
+
+        assert!(!s.browser.enable_javascript);
+        assert!(s.browser.block_popup_windows);
+        assert!(s.browser.remove_local_storage);
+        assert_eq!(s.browser.custom_browser_exam_key, "deadbeef1234");
+        assert!(!s.browser.browser_url_salt);
+        assert!(s.browser.media_capture_camera);
+        assert!(s.browser.media_capture_microphone);
+        assert!(s.browser.allow_text_zoom);
+        assert_eq!(s.browser.zoom_mode, ZoomMode::Text);
+        assert_eq!(s.browser.window_title_suffix, "ExamMode");
+        assert!(s.browser.hide_toolbar);
+        assert_eq!(s.user_interface.taskbar.height, 48);
+        assert!(s.browser.open_downloads);
+        assert_eq!(
+            s.browser.choose_file_to_upload_policy,
+            ChooseFileToUploadPolicy::ManuallyIfNotFound
+        );
+        assert!(s.browser.filter.process_main_requests);
+        assert_eq!(s.browser.filter.rules.len(), 3);
+        assert!(s.browser.referer_filter);
+        assert!(s.keyboard.ignore_exit_keys);
+        assert_eq!(s.keyboard.exit_key_1, Some(1));
+        assert_eq!(s.keyboard.exit_key_2, Some(2));
+        assert_eq!(s.keyboard.exit_key_3, Some(3));
+        assert!(!s.security.monitor_processes);
+        assert!(!s.mouse.enable_alt_mouse_wheel);
+        assert!(s.display.allow_display_mirroring);
+        assert!(s.user_interface.enable_touch_exit);
+        assert!(s.enable_logging);
+        assert!(s.browser.proxy.exclude_simple_hostnames);
+        assert!(s.security.pin_embedded_certificates);
+        assert_eq!(s.security.embedded_tls_certificates.len(), 1);
+        assert_eq!(s.security.embedded_tls_certificates[0].name, "CampusCA");
+        assert_eq!(s.browser.additional_resources.len(), 1);
+        assert_eq!(s.browser.additional_resources[0].title, "Formula Sheet");
+        assert!(s.browser.additional_resources[0].auto_open);
+        // Clipboard remains always allowed per user preference
+        assert_eq!(s.security.clipboard_policy, ClipboardPolicy::Allow);
+        assert!(!s.browser.use_isolated_clipboard);
+    }
+
+    #[test]
+    fn cli_generate_and_reload_plain_and_encrypted_seb() {
+        let tmp = std::env::temp_dir().join(format!("seb-cfg-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+
+        let plain_path = tmp.join("plain.seb");
+        let pairs = vec![
+            ("startURL".to_string(), "https://example.org/quiz".to_string()),
+            ("browserWindowTitleSuffix".to_string(), "Demo".to_string()),
+            ("taskBarHeight".to_string(), "46".to_string()),
+            ("enableZoomText".to_string(), "true".to_string()),
+        ];
+        let written = write_seb_config_file(&plain_path, &pairs, None).expect("write plain .seb");
+        assert_eq!(written.browser.start_url, "https://example.org/quiz");
+        assert_eq!(written.browser.window_title_suffix, "Demo");
+        assert_eq!(written.user_interface.taskbar.height, 46);
+
+        let reloaded = load_from_resource(&plain_path.to_string_lossy(), None, false);
+        assert_eq!(reloaded.status, LoadStatus::Success);
+        assert_eq!(reloaded.settings.browser.configuration_key, written.browser.configuration_key);
+
+        let enc_path = tmp.join("encrypted.seb");
+        let enc_written =
+            write_seb_config_file(&enc_path, &pairs, Some("test-pass")).expect("write enc .seb");
+        let no_pw = load_from_resource(&enc_path.to_string_lossy(), None, false);
+        assert_eq!(no_pw.status, LoadStatus::PasswordNeeded);
+        let with_pw = load_from_resource(&enc_path.to_string_lossy(), Some("test-pass"), false);
+        assert_eq!(with_pw.status, LoadStatus::Success);
+        assert_eq!(
+            with_pw.settings.browser.configuration_key,
+            enc_written.browser.configuration_key
+        );
+
+        let summary = format_config_summary(&with_pw.settings, "abcd");
+        assert!(summary.contains("https://example.org/quiz"));
+        assert!(summary.contains("Demo"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
