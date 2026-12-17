@@ -54,6 +54,8 @@ pub struct SebServerClient {
     current_lock_screen_id: Option<i32>,
     last_sent_user_id: String,
     last_wireless_signal: Option<i32>,
+    privacy_first: bool,
+    custom_hostname: Option<String>,
 }
 
 impl SebServerClient {
@@ -81,7 +83,72 @@ impl SebServerClient {
             current_lock_screen_id: None,
             last_sent_user_id: String::new(),
             last_wireless_signal: None,
+            privacy_first: false,
+            custom_hostname: None,
         })
+    }
+
+    pub fn set_privacy_first(&mut self, enabled: bool) {
+        self.privacy_first = enabled;
+        if enabled && self.custom_hostname.is_none() {
+            self.custom_hostname = Some(generate_windows_hostname());
+        }
+    }
+
+    pub fn set_custom_hostname(&mut self, hostname: Option<String>) {
+        let cleaned = hostname
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty());
+        if cleaned.is_some() {
+            self.custom_hostname = cleaned;
+        } else if self.privacy_first && self.custom_hostname.is_none() {
+            self.custom_hostname = Some(generate_windows_hostname());
+        } else if !self.privacy_first {
+            self.custom_hostname = None;
+        }
+    }
+
+    pub fn is_privacy_first(&self) -> bool {
+        self.privacy_first
+    }
+
+    pub fn build_handshake_form(
+        institution: &str,
+        exam_id: &str,
+        os_name: &str,
+        seb_version: &str,
+        privacy_first: bool,
+        custom_hostname: Option<&str>,
+    ) -> String {
+        let trimmed_custom = custom_hostname
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_string);
+        let (client_id, machine_name, effective_os) = if privacy_first {
+            (
+                "User".to_string(),
+                trimmed_custom.unwrap_or_else(generate_windows_hostname),
+                "Windows 10".to_string(),
+            )
+        } else {
+            (
+                std::env::var("USER").unwrap_or_else(|_| "unknown".to_string()),
+                trimmed_custom.unwrap_or_else(read_hostname),
+                os_name.to_string(),
+            )
+        };
+        let mut form = format!(
+            "institutionId={}&client_id={}&seb_machine_name={}&seb_os_name={}&seb_version={}",
+            url_encode(institution),
+            url_encode(&client_id),
+            url_encode(&machine_name),
+            url_encode(&effective_os),
+            url_encode(seb_version),
+        );
+        if !exam_id.trim().is_empty() {
+            form.push_str(&format!("&examId={}", url_encode(exam_id.trim())));
+        }
+        form
     }
 
     pub fn discover_api(&mut self) -> Result<ServerApi, String> {
@@ -166,19 +233,14 @@ impl SebServerClient {
         };
         let url = resolve_url(&self.base_url, ep)
             .ok_or_else(|| "Invalid handshake endpoint.".to_string())?;
-        let client_id = std::env::var("USER").unwrap_or_else(|_| "unknown".to_string());
-        let machine_name = read_hostname();
-        let mut form = format!(
-            "institutionId={}&client_id={}&seb_machine_name={}&seb_os_name={}&seb_version={}",
-            url_encode(&self.cfg.institution),
-            url_encode(&client_id),
-            url_encode(&machine_name),
-            url_encode(os_name),
-            url_encode(seb_version),
+        let form = Self::build_handshake_form(
+            &self.cfg.institution,
+            &self.cfg.exam_id,
+            os_name,
+            seb_version,
+            self.privacy_first,
+            self.custom_hostname.as_deref(),
         );
-        if !self.cfg.exam_id.trim().is_empty() {
-            form.push_str(&format!("&examId={}", url_encode(self.cfg.exam_id.trim())));
-        }
 
         let (headers, body) = self.execute_with_retry(
             "POST",
@@ -692,10 +754,81 @@ fn url_encode(s: &str) -> String {
     out
 }
 
+/// Generates a Windows 10/11-style default computer name (`DESKTOP-XXXXXXX`, 7 uppercase
+/// alphanumeric characters) so `--privacy-first` matches official Windows SEB client telemetry.
+pub fn generate_windows_hostname() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let mut state = nanos
+        ^ ((std::process::id() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        ^ COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let mut out = String::from("DESKTOP-");
+    for _ in 0..7 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        out.push(ALPHABET[(z as usize) % ALPHABET.len()] as char);
+    }
+    out
+}
+
 fn read_hostname() -> String {
     std::fs::read_to_string("/etc/hostname")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "linux".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshake_privacy_first_masks_os_as_windows_and_supports_custom_hostname() {
+        let priv_auto =
+            SebServerClient::build_handshake_form("1", "42", "Linux", "3.10.2", true, None);
+        assert!(priv_auto.contains("client_id=User"));
+        assert!(priv_auto.contains("seb_machine_name=DESKTOP-"));
+        assert!(priv_auto.contains("seb_os_name=Windows%2010"));
+        assert!(!priv_auto.to_ascii_lowercase().contains("linux"));
+        assert!(priv_auto.contains("examId=42"));
+
+        let priv_custom = SebServerClient::build_handshake_form(
+            "1",
+            "42",
+            "Linux",
+            "3.10.2",
+            true,
+            Some("DESKTOP-EXAM01"),
+        );
+        assert!(priv_custom.contains("client_id=User"));
+        assert!(priv_custom.contains("seb_machine_name=DESKTOP-EXAM01"));
+        assert!(priv_custom.contains("seb_os_name=Windows%2010"));
+
+        let std_custom = SebServerClient::build_handshake_form(
+            "1",
+            "",
+            "Linux",
+            "3.10.2",
+            false,
+            Some("LAB-PC-09"),
+        );
+        assert!(std_custom.contains("seb_machine_name=LAB-PC-09"));
+        assert!(std_custom.contains("seb_os_name=Linux"));
+        assert!(!std_custom.contains("examId="));
+
+        let gen = generate_windows_hostname();
+        assert_eq!(gen.len(), 15);
+        assert!(gen.starts_with("DESKTOP-"));
+        assert!(gen[8..].bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()));
+    }
 }

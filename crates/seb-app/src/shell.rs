@@ -1,10 +1,14 @@
 use crate::applications::ApplicationManager;
 use crate::assets;
-use crate::browser_pane::{verify_password_or_hash, BrowserPane, PaneAction, PaneRect};
+use crate::browser_pane::{
+    verify_password_or_hash, BrowserPane, DownloadItemStatus, DownloadItemUpdate, PaneAction,
+    PaneRect,
+};
 use crate::clipboard::{clear_gtk_clipboards, IsolatedClipboard};
 use crate::dialogs::{self, PreflightAction, RuntimeSplash, ServerFailureChoice};
+use crate::i18n::{self, TextKey};
 use crate::overlays::{ActionCenterOverlay, ActionCenterTileAction, WindowSwitcherOverlay};
-use crate::taskbar::{SebTaskbar, TaskbarAction};
+use crate::taskbar::{SebTaskbar, TaskbarAction, TaskbarWindowItem};
 use base64::Engine;
 use gtk::prelude::*;
 use seb_config::loader::{
@@ -13,12 +17,15 @@ use seb_config::loader::{
     LoadedConfiguration,
 };
 use seb_config::settings::{
-    AppSettings, ClipboardPolicy, ConfigurationMode, KioskMode, ProctoringImageFormat,
+    AppSettings, ClipboardPolicy, ConfigurationMode, KioskMode, LogLevel, ProctoringImageFormat,
     ProctoringImageQuantization, ProxyPolicy, ProxyProtocol, ServicePolicy, SessionConfiguration,
-    SessionMode, UserInterfaceMode, VirtualMachinePolicy, SEB_APPLICATION_VERSION,
+    SessionMode, UrlPolicy, UserInterfaceMode, VirtualMachinePolicy, SEB_APPLICATION_VERSION,
     SEB_COMPATIBILITY_BUILD_VERSION, SEB_COMPATIBILITY_VERSION,
 };
-use seb_config::{compute_browser_exam_key, sha256_hex};
+use seb_config::{
+    calculate_browser_exam_key_hash, calculate_configuration_key_hash, compute_browser_exam_key,
+    sha256_hex,
+};
 use seb_filter::{download_url, is_configuration_resource};
 use seb_platform::PlatformMonitor;
 use seb_proctoring::client::{ProctoringClientConfig, ProctoringState, ScreenProctoringClient};
@@ -33,8 +40,9 @@ use seb_security::{
 };
 use seb_server::client::{PingOutcome, SebServerClient, ServerConnectionConfig};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
-use std::fs;
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,6 +60,10 @@ pub struct LaunchOptions {
     pub resource: Option<String>,
     pub dev_bypass: bool,
     pub strict_lockdown: bool,
+    pub privacy_first: bool,
+    pub custom_hostname: Option<String>,
+    pub log_level_override: Option<LogLevel>,
+    pub log_file_path: Option<PathBuf>,
 }
 
 type ArcServer = Arc<Mutex<SebServerClient>>;
@@ -106,11 +118,13 @@ pub struct SebAppShell {
     workspace: gtk::Layout,
     snap_preview: gtk::Box,
     snap_preview_rect: Rc<Cell<Option<PaneRect>>>,
-    lock_screen: gtk::Box,
+    lock_screen: gtk::EventBox,
+    lock_screen_box: gtk::Box,
     config: RefCell<SessionConfiguration>,
     current_admin_password_hash: RefCell<String>,
     panes: RefCell<Vec<Rc<BrowserPane>>>,
     pane_mru_order: RefCell<Vec<u64>>,
+    additional_resource_panes: RefCell<HashMap<usize, u64>>,
     next_pane_id: Cell<u64>,
     active_pane_id: Cell<u64>,
     taskbar: RefCell<Option<Rc<SebTaskbar>>>,
@@ -124,6 +138,8 @@ pub struct SebAppShell {
     app_manager: Rc<RefCell<ApplicationManager>>,
     web_context: RefCell<Option<WebContext>>,
     active_downloads: RefCell<Vec<webkit2gtk::Download>>,
+    next_download_id: Cell<u64>,
+    active_download_map: RefCell<HashMap<u64, webkit2gtk::Download>>,
     temp_download_dir: RefCell<Option<PathBuf>>,
     temp_config_download_dir: RefCell<Option<PathBuf>>,
     temp_web_profile_dir: RefCell<Option<PathBuf>>,
@@ -131,6 +147,7 @@ pub struct SebAppShell {
     power_inhibitor: RefCell<PowerInhibitor>,
     integrity_store: RefCell<SessionIntegrityStore>,
     proctoring: RefCell<Option<Rc<ScreenProctoringClient>>>,
+    proctoring_disclaimer_accepted: Cell<bool>,
     last_proctoring_capture: RefCell<Instant>,
     pending_proctoring_action: RefCell<Option<String>>,
     deferred_proctoring_scheduled: Cell<bool>,
@@ -142,8 +159,13 @@ pub struct SebAppShell {
     last_detected_user_id: RefCell<String>,
     last_moodle_cookie_checked: RefCell<String>,
     live_proctoring_pane_id: Cell<Option<u64>>,
+    live_proctoring_data: RefCell<Option<seb_server::ProctoringInstructionData>>,
     last_battery_reported: Cell<Option<(i32, bool)>>,
     logs: Rc<RefCell<Vec<String>>>,
+    log_level_override: Cell<Option<LogLevel>>,
+    log_file_path: RefCell<Option<PathBuf>>,
+    privacy_first: Cell<bool>,
+    custom_hostname: RefCell<Option<String>>,
     strict_lockdown: Cell<bool>,
     dev_bypass: Cell<bool>,
     shutting_down: Cell<bool>,
@@ -246,7 +268,13 @@ impl SebAppShell {
             && !session_cfg.settings.server.server_url.trim().is_empty()
         {
             splash.set_status("Connecting to SEB Server...");
-            match run_server_workflow(&mut session_cfg, &splash, &current_admin_hash) {
+            match run_server_workflow(
+                &mut session_cfg,
+                &splash,
+                &current_admin_hash,
+                opts.privacy_first,
+                opts.custom_hostname.as_deref(),
+            ) {
                 Ok(srv) => active_server = srv,
                 Err(e) => {
                     splash.close();
@@ -432,10 +460,19 @@ impl SebAppShell {
         let switcher = WindowSwitcherOverlay::new();
         overlay.add_overlay(&switcher.root);
 
-        // Fullscreen Lock Screen overlay (hidden until SEB_FORCE_LOCK_SCREEN)
-        let lock_screen = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        // Fullscreen Lock Screen overlay (hidden until SEB_FORCE_LOCK_SCREEN).
+        // Wrapped in an opaque EventBox so it paints solidly above WebKitWebView on X11 & Wayland
+        // and intercepts all pointer clicks.
+        let lock_screen = gtk::EventBox::new();
+        lock_screen.set_visible_window(true);
         lock_screen.set_halign(gtk::Align::Fill);
         lock_screen.set_valign(gtk::Align::Fill);
+        lock_screen.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
+        lock_screen.connect_button_press_event(|_, _| glib::Propagation::Stop);
+        let lock_screen_box = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        lock_screen_box.set_margin_start(40);
+        lock_screen_box.set_margin_end(40);
+        lock_screen.add(&lock_screen_box);
         lock_screen.set_no_show_all(true);
         lock_screen.hide();
         overlay.add_overlay(&lock_screen);
@@ -452,10 +489,12 @@ impl SebAppShell {
             snap_preview,
             snap_preview_rect,
             lock_screen,
+            lock_screen_box,
             config: RefCell::new(session_cfg),
             current_admin_password_hash: RefCell::new(current_admin_hash),
             panes: RefCell::new(Vec::new()),
             pane_mru_order: RefCell::new(Vec::new()),
+            additional_resource_panes: RefCell::new(HashMap::new()),
             next_pane_id: Cell::new(1),
             active_pane_id: Cell::new(0),
             taskbar: RefCell::new(None),
@@ -469,6 +508,8 @@ impl SebAppShell {
             app_manager,
             web_context: RefCell::new(None),
             active_downloads: RefCell::new(Vec::new()),
+            next_download_id: Cell::new(1),
+            active_download_map: RefCell::new(HashMap::new()),
             temp_download_dir: RefCell::new(None),
             temp_config_download_dir: RefCell::new(None),
             temp_web_profile_dir: RefCell::new(None),
@@ -476,6 +517,7 @@ impl SebAppShell {
             power_inhibitor: RefCell::new(power_inhibitor),
             integrity_store: RefCell::new(integrity_store),
             proctoring: RefCell::new(None),
+            proctoring_disclaimer_accepted: Cell::new(false),
             last_proctoring_capture: RefCell::new(Instant::now() - Duration::from_secs(60)),
             pending_proctoring_action: RefCell::new(None),
             deferred_proctoring_scheduled: Cell::new(false),
@@ -487,8 +529,13 @@ impl SebAppShell {
             last_detected_user_id: RefCell::new(String::new()),
             last_moodle_cookie_checked: RefCell::new(String::new()),
             live_proctoring_pane_id: Cell::new(None),
+            live_proctoring_data: RefCell::new(None),
             last_battery_reported: Cell::new(None),
             logs: Rc::new(RefCell::new(initial_logs)),
+            log_level_override: Cell::new(opts.log_level_override),
+            log_file_path: RefCell::new(opts.log_file_path),
+            privacy_first: Cell::new(opts.privacy_first),
+            custom_hostname: RefCell::new(opts.custom_hostname.clone()),
             strict_lockdown: Cell::new(opts.strict_lockdown),
             dev_bypass: Cell::new(opts.dev_bypass),
             shutting_down: Cell::new(false),
@@ -748,8 +795,8 @@ impl SebAppShell {
                     return glib::Propagation::Stop;
                 }
                 if let Some(p) = sh.active_pane() {
-                    if p.is_find_bar_visible() {
-                        p.close_find_bar();
+                    if p.is_any_popup_visible() {
+                        p.close_all_popups();
                         return glib::Propagation::Stop;
                     }
                 }
@@ -769,9 +816,11 @@ impl SebAppShell {
                 return glib::Propagation::Stop;
             }
 
-            // Quit: Ctrl+Q / Ctrl+Shift+Q
+            // Quit: Ctrl+Q / Ctrl+Shift+Q (honors ignoreExitKeys)
             if ctrl && (key == gdk::keys::constants::q || key == gdk::keys::constants::Q) {
-                sh.request_quit(None, false);
+                if !kb.ignore_exit_keys {
+                    sh.request_quit(None, false);
+                }
                 return glib::Propagation::Stop;
             }
 
@@ -972,6 +1021,7 @@ impl SebAppShell {
             }
         }
         self.pane_mru_order.borrow_mut().clear();
+        self.additional_resource_panes.borrow_mut().clear();
         if let Some(tb) = self.taskbar.borrow_mut().take() {
             tb.remove_overlay(&self.window_overlay);
             self.outer_box.remove(&tb.root);
@@ -1048,6 +1098,8 @@ impl SebAppShell {
                 Rc::new(move |act| match act {
                     TaskbarAction::FocusWindow(id) => sh.focus_pane(id),
                     TaskbarAction::CloseWindow(id) => sh.close_pane(id),
+                    TaskbarAction::OpenAdditionalResource(idx) => sh.open_additional_resource(idx),
+                    TaskbarAction::LaunchExternalApp(idx) => sh.launch_external_app(idx),
                     TaskbarAction::ShowAbout => sh.show_about(),
                     TaskbarAction::ShowLog => {
                         dialogs::show_live_log_viewer(Some(&sh.window), Rc::clone(&sh.logs));
@@ -1061,6 +1113,9 @@ impl SebAppShell {
             );
             self.outer_box.pack_end(&tb.root, false, false, 0);
             tb.root.show_all();
+            tb.refresh_clock();
+            tb.apply_snapshot(&self.platform.snapshot());
+            tb.update_external_app_indicators(&self.app_manager.borrow());
             *self.taskbar.borrow_mut() = Some(tb);
         }
 
@@ -1181,9 +1236,17 @@ impl SebAppShell {
         let start_url = build_initial_start_url(settings);
 
         // Create Main BrowserPane (unlocked maximize!)
-        self.spawn_pane(web_context, true, &start_url);
+        self.spawn_pane(web_context.clone(), true, &start_url);
 
-        // Start Window-Only Screen Proctoring ONLY if explicitly enabled in .seb config (AGENTS.md)
+        // Auto-open any `.seb` additionalResources marked `autoOpen == true`
+        for (res_idx, res) in settings.browser.additional_resources.iter().enumerate() {
+            if res.auto_open {
+                self.open_additional_resource(res_idx);
+            }
+        }
+
+        // Start Window-Only Screen Proctoring ONLY if explicitly enabled in .seb config (AGENTS.md).
+        // Defer slightly so splash.close() + window.show_all() complete before any disclaimer modal opens!
         if settings.proctoring.enabled
             && settings.proctoring.screen_proctoring.enabled
             && !settings
@@ -1193,7 +1256,10 @@ impl SebAppShell {
                 .trim()
                 .is_empty()
         {
-            self.start_screen_proctoring(None);
+            let sh_sp = Rc::clone(self);
+            glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                sh_sp.start_screen_proctoring(None);
+            });
         }
 
         // Update lockdown helper policy if active
@@ -1216,7 +1282,9 @@ impl SebAppShell {
         // Microsoft Entra / OIDC SSO flows to report blocked cookies.
         // When an ephemeral or clear-on-startup/shutdown profile is required, use an isolated
         // temporary directory removed cleanly on shutdown.
-        let use_temp_profile = cfg.is_browser_resource
+        let use_temp_profile = self.privacy_first.get()
+            || cfg.is_browser_resource
+            || cfg.settings.browser.remove_local_storage
             || (cfg.settings.browser.delete_cookies_on_startup
                 && cfg.settings.browser.delete_cookies_on_shutdown
                 && cfg.settings.browser.delete_cache_on_shutdown);
@@ -1434,16 +1502,26 @@ impl SebAppShell {
             if !settings.browser.allow_downloads {
                 failed_dest.set(true);
                 dl.cancel();
+                dialogs::show_message(
+                    Some(&sh_dest.window),
+                    i18n::tr(TextKey::DownloadsNotAllowedTitle),
+                    i18n::tr(TextKey::DownloadsNotAllowedMessage),
+                    false,
+                );
                 return true;
             }
 
             let base_dir = sh_dest.effective_down_upload_dir();
             let clean_name = sanitize_filename(suggested, "download");
+            let show_path =
+                settings.browser.show_file_system_element_path && !sh_dest.privacy_first.get();
             let dest_path = if settings.browser.allow_custom_down_upload_location {
                 match dialogs::show_save_download_dialog(
                     Some(&sh_dest.window),
                     &base_dir,
                     &clean_name,
+                    true,
+                    show_path,
                 ) {
                     Some(p) => p,
                     None => {
@@ -1456,13 +1534,96 @@ impl SebAppShell {
                 unique_path_in_dir(&base_dir, &clean_name)
             };
 
+            let dl_id = sh_dest.next_download_id.get();
+            sh_dest.next_download_id.set(dl_id + 1);
+            sh_dest
+                .active_download_map
+                .borrow_mut()
+                .insert(dl_id, dl.clone());
+
+            let display_name = dest_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&clean_name)
+                .to_string();
+
+            sh_dest.broadcast_download_update(
+                &DownloadItemUpdate {
+                    id: dl_id,
+                    filename: display_name.clone(),
+                    fraction: 0.0,
+                    status: DownloadItemStatus::InProgress,
+                    path: Some(dest_path.clone()),
+                },
+                true,
+            );
+
             dl.set_destination(&format!("file://{}", dest_path.to_string_lossy()));
+
+            {
+                let sh_prog = Rc::clone(&sh_dest);
+                let name_prog = display_name.clone();
+                let path_prog = dest_path.clone();
+                dl.connect_received_data(move |d, _| {
+                    let frac = d.estimated_progress().clamp(0.0, 1.0);
+                    sh_prog.broadcast_download_update(
+                        &DownloadItemUpdate {
+                            id: dl_id,
+                            filename: name_prog.clone(),
+                            fraction: frac,
+                            status: DownloadItemStatus::InProgress,
+                            path: Some(path_prog.clone()),
+                        },
+                        false,
+                    );
+                });
+            }
+
+            {
+                let sh_err = Rc::clone(&sh_dest);
+                let name_err = display_name.clone();
+                dl.connect_failed(move |_, err| {
+                    sh_err.active_download_map.borrow_mut().remove(&dl_id);
+                    let cancelled = err
+                        .message()
+                        .to_ascii_lowercase()
+                        .contains("cancel");
+                    sh_err.broadcast_download_update(
+                        &DownloadItemUpdate {
+                            id: dl_id,
+                            filename: name_err.clone(),
+                            fraction: 0.0,
+                            status: if cancelled {
+                                DownloadItemStatus::Cancelled
+                            } else {
+                                DownloadItemStatus::Failed
+                            },
+                            path: None,
+                        },
+                        false,
+                    );
+                });
+            }
+
             let sh_fin = Rc::clone(&sh_dest);
             let p_str = dest_path.to_string_lossy().to_string();
+            let path_fin = dest_path.clone();
+            let name_fin = display_name;
             let failed_fin = Rc::clone(&failed_dest);
             dl.connect_finished(move |d| {
                 sh_fin.active_downloads.borrow_mut().retain(|x| x != d);
+                sh_fin.active_download_map.borrow_mut().remove(&dl_id);
                 if !failed_fin.get() {
+                    sh_fin.broadcast_download_update(
+                        &DownloadItemUpdate {
+                            id: dl_id,
+                            filename: name_fin.clone(),
+                            fraction: 1.0,
+                            status: DownloadItemStatus::Completed,
+                            path: Some(path_fin.clone()),
+                        },
+                        false,
+                    );
                     sh_fin.log_to_server(&format!("Browser download completed: {p_str}"), "INFO");
                 }
             });
@@ -1545,23 +1706,169 @@ impl SebAppShell {
     }
 
     fn cancel_all_downloads(&self) {
+        self.active_download_map.borrow_mut().clear();
         for dl in self.active_downloads.borrow_mut().drain(..) {
             dl.cancel();
         }
     }
 
+    fn broadcast_download_update(&self, update: &DownloadItemUpdate, open_popup: bool) {
+        let active_id = self.active_pane_id.get();
+        for pane in self.panes.borrow().iter() {
+            pane.upsert_download_item(update, open_popup && pane.id == active_id);
+        }
+    }
+
+    fn launch_external_app(&self, idx: usize) {
+        let needs_pick = {
+            let mgr = self.app_manager.borrow();
+            mgr.apps
+                .get(idx)
+                .map(|a| (a.needs_custom_path(), a.display_title()))
+        };
+        let Some((needs_custom, title)) = needs_pick else {
+            return;
+        };
+        if needs_custom {
+            let show_path = self.config.borrow().settings.browser.show_file_system_element_path
+                && !self.privacy_first.get();
+            if let Some(chosen) =
+                dialogs::show_choose_executable_dialog(Some(&self.window), &title, show_path)
+            {
+                let ok = {
+                    let mut mgr = self.app_manager.borrow_mut();
+                    mgr.apps
+                        .get_mut(idx)
+                        .is_some_and(|a| a.set_custom_executable(chosen))
+                };
+                if !ok {
+                    dialogs::show_message(
+                        Some(&self.window),
+                        "Application Blocked",
+                        "Selected executable failed signature or validity verification.",
+                        true,
+                    );
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+        let mut mgr = self.app_manager.borrow_mut();
+        if let Some(app) = mgr.apps.get_mut(idx) {
+            app.poll_windows();
+            let wins = app.windows();
+            if let Some(w) = wins.iter().find(|w| !w.x11_id.is_empty()) {
+                crate::applications::ManagedExternalApp::activate_window(&w.x11_id);
+                return;
+            }
+            if app.has_running_instances() {
+                // Already running; avoid spawning duplicate instances when WM hides X11 window IDs
+                return;
+            }
+            app.start();
+        }
+        if let Some(ref tb) = *self.taskbar.borrow() {
+            tb.update_external_app_indicators(&mgr);
+        }
+    }
+
+    fn open_additional_resource(self: &Rc<Self>, idx: usize) {
+        let res_opt = self
+            .config
+            .borrow()
+            .settings
+            .browser
+            .additional_resources
+            .get(idx)
+            .cloned();
+        let Some(res) = res_opt else { return };
+        let Some(ctx) = self.web_context.borrow().clone() else {
+            return;
+        };
+        // Focus existing pane if this additional resource is already open instead of spawning duplicates
+        if let Some(&existing_pid) = self.additional_resource_panes.borrow().get(&idx) {
+            if self.panes.borrow().iter().any(|p| p.id == existing_pid) {
+                self.focus_pane(existing_pid);
+                return;
+            }
+        }
+        if !res.url.trim().is_empty() {
+            let target = download_url(&res.url);
+            self.spawn_pane(ctx, false, &target);
+            let new_pid = self.active_pane_id.get();
+            // Optional compact tool-window dimensions via `?seb_w=W&seb_h=H`
+            if let Ok(parsed) = Url::parse(&target) {
+                let mut req_w: Option<i32> = None;
+                let mut req_h: Option<i32> = None;
+                for (k, v) in parsed.query_pairs() {
+                    if k == "seb_w" {
+                        req_w = v.parse::<i32>().ok();
+                    } else if k == "seb_h" {
+                        req_h = v.parse::<i32>().ok();
+                    }
+                }
+                if let (Some(rw), Some(rh)) = (req_w, req_h) {
+                    if let Some(p) = self.panes.borrow().iter().find(|p| p.id == new_pid).cloned() {
+                        let ws_w = self.workspace.allocated_width().max(1024);
+                        let ws_h = self.workspace.allocated_height().max(700);
+                        let w = rw.clamp(360, (ws_w - 32).max(360));
+                        let h = rh.clamp(240, (ws_h - 32).max(240));
+                        let x = (ws_w - w - 28).max(16);
+                        let y = 28.min((ws_h - h).max(0));
+                        p.set_windowed_rect(&self.workspace, PaneRect { x, y, w, h }, false);
+                    }
+                }
+            }
+            self.additional_resource_panes
+                .borrow_mut()
+                .insert(idx, new_pid);
+            self.sync_taskbar_windows();
+        } else if !res.resource_data.is_empty() {
+            let fname = sanitize_filename(&res.resource_data_filename, "resource.html");
+            let dir = self
+                .config
+                .borrow()
+                .app_config
+                .temporary_directory
+                .join(format!("resource-{}-{}", std::process::id(), idx));
+            let _ = fs::create_dir_all(&dir);
+            let path = dir.join(&fname);
+            if fs::write(&path, &res.resource_data).is_ok() {
+                let html = String::from_utf8_lossy(&res.resource_data).to_string();
+                self.spawn_pane(ctx, false, "about:blank");
+                let new_pid = self.active_pane_id.get();
+                self.additional_resource_panes
+                    .borrow_mut()
+                    .insert(idx, new_pid);
+                if let Some(p) = self.active_pane() {
+                    p.web_view.load_html(&html, None);
+                }
+                self.sync_taskbar_windows();
+            }
+        }
+    }
+
     fn spawn_pane(self: &Rc<Self>, context: WebContext, is_main: bool, url: &str) {
-        let cfg = self.config.borrow().clone();
+        let mut cfg = self.config.borrow().clone();
+        if self.privacy_first.get() {
+            cfg.settings.browser.show_file_system_element_path = false;
+        }
         let settings = &cfg.settings;
-        let win_settings = if is_main {
+        let mut win_settings = if is_main {
             settings.browser.main_window.clone()
         } else {
             settings.browser.additional_window.clone()
         };
+        if !is_main && url.contains("seb_no_toolbar=1") {
+            win_settings.show_toolbar = false;
+            win_settings.allow_address_bar = false;
+            win_settings.show_home_button = false;
+        }
 
         let bek = compute_effective_bek(&cfg);
         let ck = settings.browser.configuration_key.clone();
-        let ua = build_user_agent(settings);
+        let ua = build_user_agent(settings, self.privacy_first.get());
         let home_target = build_home_url(settings);
         let upload_dir = self.effective_down_upload_dir();
 
@@ -1584,6 +1891,7 @@ impl SebAppShell {
             home_target,
             upload_dir,
             Rc::clone(&self.clipboard),
+            self.privacy_first.get(),
             url,
             Rc::new(move |act| match act {
                 PaneAction::Focus(pid) => sh.focus_pane(pid),
@@ -1595,7 +1903,13 @@ impl SebAppShell {
                         if ac.is_visible() {
                             let panes = sh.panes.borrow().clone();
                             let sh_f = Rc::clone(&sh);
-                            ac.refresh_windows(&panes, Rc::new(move |id| sh_f.focus_pane(id)));
+                            let sh_a = Rc::clone(&sh);
+                            ac.refresh_windows(
+                                &panes,
+                                &sh.app_manager,
+                                Rc::new(move |id| sh_f.focus_pane(id)),
+                                Rc::new(move |idx| sh_a.launch_external_app(idx)),
+                            );
                         }
                     }
                     if pid == sh.active_pane_id.get() {
@@ -1641,9 +1955,32 @@ impl SebAppShell {
                 PaneAction::OpenPdfInline { pane_id, url } => {
                     sh.open_pdf_inline(pane_id, &url);
                 }
+                PaneAction::CancelDownload(dl_id) => {
+                    if let Some(dl) = sh.active_download_map.borrow_mut().remove(&dl_id) {
+                        dl.cancel();
+                    }
+                }
+                PaneAction::OpenDownloadedFile(path) => {
+                    if sh.config.borrow().settings.browser.open_downloads && path.is_file() {
+                        if path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                        {
+                            let uri = format!("file://{}", path.to_string_lossy());
+                            if let Some(active_id) = sh.active_pane().map(|p| p.id) {
+                                sh.open_local_pdf_inline(active_id, &path, &uri);
+                            }
+                        } else {
+                            sh.log_to_server(
+                                &format!("Downloaded file saved at: {}", path.display()),
+                                "INFO",
+                            );
+                        }
+                    }
+                }
                 PaneAction::Log(msg) => {
-                    eprintln!("{msg}");
-                    sh.logs.borrow_mut().push(msg);
+                    sh.log_to_server(&msg, "INFO");
                 }
             }),
         );
@@ -1657,13 +1994,34 @@ impl SebAppShell {
         }
 
         self.workspace.put(&pane.root, 0, 0);
+        let raw_ws_w = self.workspace.allocated_width();
+        let raw_ws_h = self.workspace.allocated_height();
+        let ws_unallocated = raw_ws_w < 100 || raw_ws_h < 100;
         if is_main {
-            pane.maximize(&self.workspace);
+            let custom_main_size = !win_settings.full_screen_mode
+                && (win_settings.absolute_width.is_some()
+                    || win_settings.absolute_height.is_some()
+                    || win_settings.relative_width.is_some_and(|w| w < 100)
+                    || win_settings.relative_height.is_some_and(|h| h < 100));
+            if custom_main_size {
+                let ws_w = raw_ws_w.max(1024);
+                let ws_h = raw_ws_h.max(700);
+                let rect = BrowserPane::compute_initial_subwindow_rect(ws_w, ws_h, &win_settings);
+                pane.set_windowed_rect(&self.workspace, rect, false);
+                if ws_unallocated {
+                    pane.mark_pending_initial_layout();
+                }
+            } else {
+                pane.maximize(&self.workspace);
+            }
         } else {
-            let ws_w = self.workspace.allocated_width().max(1024);
-            let ws_h = self.workspace.allocated_height().max(700);
+            let ws_w = raw_ws_w.max(1024);
+            let ws_h = raw_ws_h.max(700);
             let rect = BrowserPane::compute_initial_subwindow_rect(ws_w, ws_h, &win_settings);
             pane.set_windowed_rect(&self.workspace, rect, false);
+            if ws_unallocated {
+                pane.mark_pending_initial_layout();
+            }
         }
         pane.root.show_all();
         self.panes.borrow_mut().push(pane);
@@ -1770,7 +2128,14 @@ impl SebAppShell {
                     && !next_cfg.settings.server.server_url.trim().is_empty()
                 {
                     splash.set_status("Connecting to SEB Server...");
-                    match run_server_workflow(&mut next_cfg, &splash, &session_admin_hash) {
+                    let custom_host = self.custom_hostname.borrow().clone();
+                    match run_server_workflow(
+                        &mut next_cfg,
+                        &splash,
+                        &session_admin_hash,
+                        self.privacy_first.get(),
+                        custom_host.as_deref(),
+                    ) {
                         Ok(srv) => next_server = srv,
                         Err(e) => {
                             splash.close();
@@ -1934,6 +2299,7 @@ impl SebAppShell {
             }
         }
         self.raise_floating_proctoring();
+        self.sync_taskbar_windows();
     }
 
     fn touch_pane_mru(&self, id: u64) {
@@ -2083,6 +2449,33 @@ impl SebAppShell {
         if let Some(pane) = self.panes.borrow().iter().find(|p| p.id == id) {
             pane.set_minimized(true);
         }
+        // If the active pane was minimized, switch focus to the next visible pane so taskbar updates cleanly
+        if self.active_pane_id.get() == id {
+            let next = {
+                let panes = self.panes.borrow();
+                let mru = self.pane_mru_order.borrow();
+                mru.iter()
+                    .copied()
+                    .find(|&mid| {
+                        mid != id
+                            && panes
+                                .iter()
+                                .any(|p| p.id == mid && !p.minimized.get())
+                    })
+                    .or_else(|| {
+                        panes
+                            .iter()
+                            .rev()
+                            .find(|p| p.id != id && !p.minimized.get())
+                            .map(|p| p.id)
+                    })
+            };
+            if let Some(nid) = next {
+                self.focus_pane(nid);
+                return;
+            }
+        }
+        self.sync_taskbar_windows();
     }
 
     fn close_pane(&self, id: u64) {
@@ -2096,6 +2489,9 @@ impl SebAppShell {
             if self.live_proctoring_pane_id.get() == Some(id) {
                 self.live_proctoring_pane_id.set(None);
             }
+            self.additional_resource_panes
+                .borrow_mut()
+                .retain(|_, pid| *pid != id);
             self.pane_mru_order.borrow_mut().retain(|&x| x != id);
             let next_to_focus = if self.active_pane_id.get() == id {
                 let mru = self.pane_mru_order.borrow();
@@ -2118,14 +2514,31 @@ impl SebAppShell {
     }
 
     fn sync_taskbar_windows(&self) {
-        let items: Vec<(u64, String, bool)> = self
-            .panes
-            .borrow()
+        let active_id = self.active_pane_id.get();
+        let panes = self.panes.borrow();
+        let add_map = self.additional_resource_panes.borrow();
+        let items: Vec<TaskbarWindowItem> = panes
             .iter()
-            .map(|p| (p.id, p.title(), p.is_main))
+            .map(|p| TaskbarWindowItem {
+                id: p.id,
+                title: p.title(),
+                is_main: p.is_main,
+                is_active: p.id == active_id,
+                is_minimized: p.minimized.get(),
+            })
             .collect();
+        let mut active_add_res = None;
+        let mut open_add_res = Vec::new();
+        for (&res_idx, &pid) in add_map.iter() {
+            if let Some(pane) = panes.iter().find(|p| p.id == pid) {
+                open_add_res.push(res_idx);
+                if pid == active_id && !pane.minimized.get() {
+                    active_add_res = Some(res_idx);
+                }
+            }
+        }
         if let Some(ref tb) = *self.taskbar.borrow() {
-            tb.update_window_list(&items);
+            tb.update_window_list(&items, active_add_res, &open_add_res);
         }
     }
 
@@ -2133,8 +2546,15 @@ impl SebAppShell {
         if let Some(ref ac) = *self.action_center.borrow() {
             let panes = self.panes.borrow().clone();
             let snap = self.platform.snapshot();
-            let sh = Rc::clone(self);
-            ac.toggle(&panes, &snap, Rc::new(move |id| sh.focus_pane(id)));
+            let sh_f = Rc::clone(self);
+            let sh_a = Rc::clone(self);
+            ac.toggle(
+                &panes,
+                &self.app_manager,
+                &snap,
+                Rc::new(move |id| sh_f.focus_pane(id)),
+                Rc::new(move |idx| sh_a.launch_external_app(idx)),
+            );
         }
     }
 
@@ -2199,12 +2619,13 @@ impl SebAppShell {
             return;
         }
         if !sec.quit_password_hash.is_empty() {
-            let prompt =
-                custom_prompt.unwrap_or("Enter the quit password to close Safe Exam Browser:");
+            let prompt = custom_prompt.unwrap_or_else(|| i18n::tr(TextKey::QuitPasswordMessage));
             loop {
-                let Some(pw) =
-                    dialogs::prompt_password(Some(&self.window), "Quit Safe Exam Browser", prompt)
-                else {
+                let Some(pw) = dialogs::prompt_password(
+                    Some(&self.window),
+                    i18n::tr(TextKey::QuitPasswordTitle),
+                    prompt,
+                ) else {
                     self.quit_prompt_active.set(false);
                     return;
                 };
@@ -2268,6 +2689,7 @@ impl SebAppShell {
             &compat_ver,
             &cfg_key,
             &bek,
+            self.privacy_first.get(),
         );
     }
 
@@ -2316,24 +2738,86 @@ impl SebAppShell {
     }
 
     fn log_to_server(&self, message: &str, severity: &str) {
-        self.logs
-            .borrow_mut()
-            .push(format!("[{severity}] {message}"));
-        if self.server_client.borrow().is_some() {
+        let (cfg_level, url_policy, enable_file_log, log_dir, temp_dir) = {
+            let cfg = self.config.borrow();
+            (
+                cfg.settings.log_level,
+                cfg.settings.browser.main_window.url_policy,
+                cfg.settings.enable_logging,
+                cfg.settings.log_directory.clone(),
+                cfg.app_config.temporary_directory.clone(),
+            )
+        };
+        let effective_level = self.log_level_override.get().unwrap_or(cfg_level);
+        if !should_emit_log(effective_level, severity) {
+            return;
+        }
+        let redacted = redact_sensitive_log_text(message, url_policy);
+        let line = format!("[{severity}] {redacted}");
+        self.logs.borrow_mut().push(line.clone());
+
+        // Optional redacted local file logging (disabled in --privacy-first mode!)
+        if !self.privacy_first.get() {
+            let file_target = self.log_file_path.borrow().clone().or_else(|| {
+                if enable_file_log {
+                    let base = if !log_dir.trim().is_empty() {
+                        PathBuf::from(log_dir.trim())
+                    } else {
+                        temp_dir
+                            .parent()
+                            .map(|p| p.join("Logs"))
+                            .unwrap_or_else(|| temp_dir.clone())
+                    };
+                    let _ = fs::create_dir_all(&base);
+                    Some(base.join("seb-session.log"))
+                } else {
+                    None
+                }
+            });
+            if let Some(path) = file_target {
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+                    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+                    let _ = writeln!(f, "{ts} {line}");
+                }
+            }
+        }
+
+        // In --privacy-first mode, suppress non-error log uploads to SEB Server
+        let allow_server_log =
+            !self.privacy_first.get() || severity.eq_ignore_ascii_case("ERROR");
+        if allow_server_log && self.server_client.borrow().is_some() {
             if let Ok(mut q) = self.pending_server_events.lock() {
                 if q.logs.len() >= 256 {
                     q.logs.pop_front();
                 }
-                q.logs
-                    .push_back((message.to_string(), severity.to_string()));
+                q.logs.push_back((redacted, severity.to_string()));
             }
             self.wake_server_worker();
         }
     }
 
+    fn ensure_proctoring_disclaimer(&self) -> bool {
+        let show_disclaimer = self.config.borrow().settings.proctoring.show_disclaimer;
+        if !show_disclaimer || self.proctoring_disclaimer_accepted.get() {
+            return true;
+        }
+        let ok = dialogs::show_proctoring_disclaimer(Some(&self.window));
+        if ok {
+            self.proctoring_disclaimer_accepted.set(true);
+        }
+        ok
+    }
+
     fn start_screen_proctoring(&self, session_id_override: Option<String>) {
         let sp = self.config.borrow().settings.proctoring.screen_proctoring.clone();
         if sp.service_url.trim().is_empty() {
+            return;
+        }
+        if !self.ensure_proctoring_disclaimer() {
+            self.log_to_server("Screen Proctoring cancelled at disclaimer.", "INFO");
             return;
         }
         let cache_dir = self
@@ -2419,8 +2903,9 @@ impl SebAppShell {
     }
 
     /// Captures ONLY the Safe Exam Browser GTK window surface (NEVER full OS screen).
-    /// Composites active WebKitGTK `snapshot()` onto the GTK window Cairo surface so Wayland
-    /// accelerated WebViews are captured faithfully alongside SEB chrome.
+    /// Composites ALL visible panes (main window, sub-windows, popups, floating ProctoringWindow)
+    /// in exact bottom-to-top z-order with HiDPI scale correction, plus all visible in-pane popups
+    /// (Menu/Downloads/Find) and top-level SEB overlays (Action Center, Taskbar popups, Modals, Lock Screen).
     fn capture_proctoring_frame_now(&self, trigger_action: &str) {
         if self.proctoring.borrow().is_none() {
             return;
@@ -2459,60 +2944,198 @@ impl SebAppShell {
         };
         *self.last_proctoring_capture.borrow_mut() = Instant::now();
 
-        let submit_surface = |surf: &mut cairo::ImageSurface, width: i32, height: i32| -> Option<Vec<u8>> {
-            surf.flush();
-            let stride = surf.stride() as usize;
-            let data = surf.data().ok()?;
-            let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
-            for y in 0..(height as usize) {
-                for x in 0..(width as usize) {
-                    let src = y * stride + x * 4;
-                    let dst = (y * (width as usize) + x) * 4;
-                    rgba[dst] = data[src + 2];
-                    rgba[dst + 1] = data[src + 1];
-                    rgba[dst + 2] = data[src];
-                    rgba[dst + 3] = data[src + 3];
-                }
-            }
-            Some(rgba)
-        };
-
-        if let Some(ref pane) = active {
-            if pane.root.is_visible() && pane.web_view.is_mapped() {
-                if let Some((wx, wy)) = pane.web_view.translate_coordinates(&self.window, 0, 0) {
-                    let wv_alloc = pane.web_view.allocation();
-                    let wv_w = wv_alloc.width();
-                    let wv_h = wv_alloc.height();
-                    if wv_w > 0 && wv_h > 0 {
-                        let client_opt = self.proctoring.borrow().clone();
-                        let meta_c = meta.clone();
-                        pane.web_view.snapshot(
-                            webkit2gtk::SnapshotRegion::Visible,
-                            webkit2gtk::SnapshotOptions::NONE,
-                            gio::Cancellable::NONE,
-                            move |res| {
-                                let Some(client) = client_opt else { return };
-                                if let Ok(wv_surf) = res {
-                                    if let Ok(cr) = cairo::Context::new(&surface) {
-                                        let _ = cr.set_source_surface(&wv_surf, wx as f64, wy as f64);
-                                        let _ = cr.paint();
-                                    }
-                                }
-                                if let Some(rgba) = submit_surface(&mut surface, w, h) {
-                                    client.submit_window_rgba(&rgba, w as u32, h as u32, &meta_c);
-                                }
-                            },
-                        );
-                        return;
+        let submit_surface =
+            |surf: &mut cairo::ImageSurface, width: i32, height: i32| -> Option<Vec<u8>> {
+                surf.flush();
+                let stride = surf.stride() as usize;
+                let data = surf.data().ok()?;
+                let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+                for y in 0..(height as usize) {
+                    for x in 0..(width as usize) {
+                        let src = y * stride + x * 4;
+                        let dst = (y * (width as usize) + x) * 4;
+                        rgba[dst] = data[src + 2];
+                        rgba[dst + 1] = data[src + 1];
+                        rgba[dst + 2] = data[src];
+                        rgba[dst + 3] = data[src + 3];
                     }
                 }
+                Some(rgba)
+            };
+
+        // Order ALL visible, non-minimized panes bottom-to-top (floating proctoring window always topmost)
+        let float_id = self.live_proctoring_pane_id.get();
+        let mut ordered: Vec<Rc<BrowserPane>> = self
+            .panes_in_mru_order()
+            .into_iter()
+            .rev()
+            .filter(|p| !p.minimized.get() && p.root.is_visible() && p.web_view.is_mapped())
+            .collect();
+        if let Some(fid) = float_id {
+            if let Some(pos) = ordered.iter().position(|p| p.id == fid) {
+                let fp = ordered.remove(pos);
+                ordered.push(fp);
             }
         }
 
-        if let Some(rgba) = submit_surface(&mut surface, w, h) {
-            if let Some(ref client) = *self.proctoring.borrow() {
-            client.submit_window_rgba(&rgba, w as u32, h as u32, &meta);
+        struct PaneCaptureInfo {
+            pane: Rc<BrowserPane>,
+            px: i32,
+            py: i32,
+            wx: i32,
+            wy: i32,
+            wv_w: i32,
+            wv_h: i32,
         }
+
+        let mut targets: Vec<PaneCaptureInfo> = Vec::new();
+        for pane in ordered {
+            let Some((px, py)) = pane.root.translate_coordinates(&self.window, 0, 0) else {
+                continue;
+            };
+            let Some((wx, wy)) = pane.web_view.translate_coordinates(&self.window, 0, 0) else {
+                continue;
+            };
+            let wv_alloc = pane.web_view.allocation();
+            if wv_alloc.width() <= 0 || wv_alloc.height() <= 0 {
+                continue;
+            }
+            targets.push(PaneCaptureInfo {
+                pane,
+                px,
+                py,
+                wx,
+                wy,
+                wv_w: wv_alloc.width(),
+                wv_h: wv_alloc.height(),
+            });
+        }
+
+        if targets.is_empty() {
+            if let Some(rgba) = submit_surface(&mut surface, w, h) {
+                if let Some(ref client) = *self.proctoring.borrow() {
+                    client.submit_window_rgba(&rgba, w as u32, h as u32, &meta);
+                }
+            }
+            return;
+        }
+
+        let ws_clip_h = self
+            .workspace
+            .translate_coordinates(&self.window, 0, 0)
+            .map(|(_, y)| y + self.workspace.allocated_height())
+            .unwrap_or(h)
+            .clamp(1, h);
+
+        let total = targets.len();
+        let slots: Rc<RefCell<Vec<Option<cairo::Surface>>>> =
+            Rc::new(RefCell::new(vec![None; total]));
+        let remaining = Rc::new(Cell::new(total));
+        let surface_rc = Rc::new(RefCell::new(Some(surface)));
+        let targets_rc = Rc::new(targets);
+        let client_opt = self.proctoring.borrow().clone();
+        let win_c = self.window.clone();
+        let overlay_c = self.window_overlay.clone();
+        let outer_widget: gtk::Widget = self.outer_box.clone().upcast();
+
+        for idx in 0..total {
+            let wv = targets_rc[idx].pane.web_view.clone();
+            let slots_c = Rc::clone(&slots);
+            let rem_c = Rc::clone(&remaining);
+            let surf_c = Rc::clone(&surface_rc);
+            let t_rc = Rc::clone(&targets_rc);
+            let client_c = client_opt.clone();
+            let meta_c = meta.clone();
+            let win_done = win_c.clone();
+            let ov_done = overlay_c.clone();
+            let outer_done = outer_widget.clone();
+
+            wv.snapshot(
+                webkit2gtk::SnapshotRegion::Visible,
+                webkit2gtk::SnapshotOptions::NONE,
+                gio::Cancellable::NONE,
+                move |res| {
+                    if let Ok(s) = res {
+                        if let Some(slot) = slots_c.borrow_mut().get_mut(idx) {
+                            *slot = Some(s);
+                        }
+                    }
+                    let left = rem_c.get().saturating_sub(1);
+                    rem_c.set(left);
+                    if left > 0 {
+                        return;
+                    }
+                    let Some(client) = client_c else { return };
+                    let Some(mut surf) = surf_c.borrow_mut().take() else {
+                        return;
+                    };
+
+                    if let Ok(cr) = cairo::Context::new(&surf) {
+                        let snaps = slots_c.borrow();
+                        for (i, info) in t_rc.iter().enumerate() {
+                            // 1. Draw pane window chrome/frame clipped to workspace (never covering taskbar)
+                            let _ = cr.save();
+                            cr.rectangle(0.0, 0.0, w as f64, ws_clip_h as f64);
+                            cr.clip();
+                            cr.translate(info.px as f64, info.py as f64);
+                            info.pane.root.draw(&cr);
+                            let _ = cr.restore();
+
+                            // 2. Composite this pane's WebView snapshot with HiDPI scale fitting
+                            if let Some(ref wv_surf) = snaps[i] {
+                                let _ = cr.save();
+                                let clip_h =
+                                    (info.wv_h).min((ws_clip_h - info.wy).max(0));
+                                cr.rectangle(
+                                    info.wx as f64,
+                                    info.wy as f64,
+                                    info.wv_w as f64,
+                                    clip_h as f64,
+                                );
+                                cr.clip();
+                                cr.translate(info.wx as f64, info.wy as f64);
+                                if let Ok(img) =
+                                    cairo::ImageSurface::try_from(wv_surf.clone())
+                                {
+                                    let (dsx, dsy) = img.device_scale();
+                                    let eff_w = (img.width() as f64) / dsx.max(1e-6);
+                                    let eff_h = (img.height() as f64) / dsy.max(1e-6);
+                                    if eff_w > 0.0 && eff_h > 0.0 {
+                                        cr.scale(
+                                            (info.wv_w as f64) / eff_w,
+                                            (info.wv_h as f64) / eff_h,
+                                        );
+                                    }
+                                }
+                                let _ = cr.set_source_surface(wv_surf, 0.0, 0.0);
+                                let _ = cr.paint();
+                                let _ = cr.restore();
+                            }
+
+                            // 3. Draw visible in-pane popups (Menu ☰, Downloads ↓, Find Bar) above WebView
+                            info.pane.draw_visible_overlays_onto(&cr, &win_done);
+                        }
+
+                        // 4. Composite all visible top-level SEB overlays (Action Center, Taskbar popups,
+                        //    Alt+Tab Switcher, Modals, Live Log Viewer, Lock Screen) above all panes!
+                        for child in ov_done.children() {
+                            if child == outer_done || !child.is_visible() || !child.is_mapped() {
+                                continue;
+                            }
+                            if let Some((ox, oy)) = child.translate_coordinates(&win_done, 0, 0) {
+                                let _ = cr.save();
+                                cr.translate(ox as f64, oy as f64);
+                                child.draw(&cr);
+                                let _ = cr.restore();
+                            }
+                        }
+                    }
+
+                    if let Some(rgba) = submit_surface(&mut surf, w, h) {
+                        client.submit_window_rgba(&rgba, w as u32, h as u32, &meta_c);
+                    }
+                },
+            );
         }
     }
 
@@ -2541,7 +3164,7 @@ impl SebAppShell {
             &collect_gdk_screen_names(),
         ) {
             violation = Some(err);
-        } else if !self.strict_lockdown.get() {
+        } else if !self.strict_lockdown.get() && cfg.settings.security.monitor_processes {
             let bl = build_blacklist(&cfg.settings);
             let found = detect_prohibited_processes(&bl);
             if !found.is_empty() {
@@ -2917,6 +3540,11 @@ impl SebAppShell {
                                 cfg.settings.proctoring.receive_audio = inst.receive_audio;
                                 cfg.settings.proctoring.receive_video = inst.receive_video;
                             }
+                            if let Some(live_data) = self.live_proctoring_data.borrow().clone() {
+                                if self.live_proctoring_pane_id.get().is_some() {
+                                    self.start_live_proctoring(&live_data);
+                                }
+                            }
                             self.log_to_server(
                                 &format!(
                                     "Proctoring settings reconfigured (chat={}, audio={}, video={}).",
@@ -3032,6 +3660,11 @@ impl SebAppShell {
     }
 
     fn start_live_proctoring(self: &Rc<Self>, data: &seb_server::ProctoringInstructionData) {
+        if !self.ensure_proctoring_disclaimer() {
+            self.log_to_server("Live proctoring cancelled at disclaimer.", "INFO");
+            return;
+        }
+        *self.live_proctoring_data.borrow_mut() = Some(data.clone());
         let Some(ctx) = self.web_context.borrow().clone() else {
             return;
         };
@@ -3085,8 +3718,10 @@ impl SebAppShell {
         }
 
         // Spawn compact floating ProctoringWindow (4.2): no browser toolbar/address bar,
-        // positioned neatly in the bottom-right corner of the workspace.
+        // positioned neatly in the bottom-right corner of the workspace, with camera/mic enabled.
         let orig_additional = self.config.borrow().settings.browser.additional_window.clone();
+        let orig_cam = self.config.borrow().settings.browser.media_capture_camera;
+        let orig_mic = self.config.borrow().settings.browser.media_capture_microphone;
         {
             let mut cfg = self.config.borrow_mut();
             let aw = &mut cfg.settings.browser.additional_window;
@@ -3098,17 +3733,22 @@ impl SebAppShell {
             aw.allow_forward_navigation = false;
             aw.always_on_top = true;
             aw.full_screen_mode = false;
+            cfg.settings.browser.media_capture_camera = true;
+            cfg.settings.browser.media_capture_microphone = true;
         }
         self.spawn_pane(ctx, false, &target_url);
         {
-            self.config.borrow_mut().settings.browser.additional_window = orig_additional;
+            let mut cfg = self.config.borrow_mut();
+            cfg.settings.browser.additional_window = orig_additional;
+            cfg.settings.browser.media_capture_camera = orig_cam;
+            cfg.settings.browser.media_capture_microphone = orig_mic;
         }
         let new_id = self.active_pane_id.get();
         if let Some(pane) = self.panes.borrow().iter().find(|p| p.id == new_id).cloned() {
             let ws_w = self.workspace.allocated_width().max(1024);
             let ws_h = self.workspace.allocated_height().max(700);
-            let pw = 260;
-            let ph = 195;
+            let pw = 300;
+            let ph = 220;
             pane.enable_floating_proctoring_mode(&self.workspace);
             pane.set_windowed_rect(
                 &self.workspace,
@@ -3155,16 +3795,73 @@ impl SebAppShell {
         }
     }
 
+    fn open_local_pdf_inline(&self, pane_id: u64, pdf_path: &Path, display_uri: &str) {
+        let Some(pane) = self.panes.borrow().iter().find(|p| p.id == pane_id).cloned() else {
+            return;
+        };
+        let (show_toolbar, allow_print, tmp_dir) = {
+            let cfg = self.config.borrow();
+            (
+                cfg.settings.browser.allow_pdf_reader_toolbar,
+                cfg.settings.browser.allow_print,
+                cfg.app_config
+                    .temporary_directory
+                    .join(format!("pdf-local-{}-{}", std::process::id(), now_nanos())),
+            )
+        };
+        let _ = fs::create_dir_all(&tmp_dir);
+        let copy_path = tmp_dir.join("document.pdf");
+        if fs::copy(pdf_path, &copy_path).is_err() {
+            return;
+        }
+        let html = render_local_pdf_file_to_html(&tmp_dir, &copy_path, show_toolbar, allow_print)
+            .unwrap_or_else(|err| {
+                format!(
+                    "<!doctype html><html><body style=\"font-family:sans-serif;background:#f0f0f0;color:#000;padding:24px;\"><h3>PDF Viewer</h3><p>{}</p></body></html>",
+                    html_escape(&err)
+                )
+            });
+        pane.load_inline_document(&html, display_uri);
+    }
+
     fn open_pdf_inline(self: &Rc<Self>, pane_id: u64, pdf_url: &str) {
         let Some(pane) = self.panes.borrow().iter().find(|p| p.id == pane_id).cloned() else {
             return;
         };
-        let show_toolbar = self.config.borrow().settings.browser.allow_pdf_reader_toolbar;
-        let allow_print = self.config.borrow().settings.browser.allow_print;
+        let (show_toolbar, allow_print, proxy_cfg, ck_hdr, bek_hdr) = {
+            let cfg = self.config.borrow();
+            let b = &cfg.settings.browser;
+            let ck_val = if b.send_configuration_key && !b.configuration_key.is_empty() {
+                if b.browser_url_salt {
+                    calculate_configuration_key_hash(&b.configuration_key, pdf_url)
+                } else {
+                    b.configuration_key.clone()
+                }
+            } else {
+                String::new()
+            };
+            let bek = compute_effective_bek(&cfg);
+            let bek_val = if b.send_browser_exam_key && !bek.is_empty() {
+                if b.browser_url_salt {
+                    calculate_browser_exam_key_hash(&bek, pdf_url)
+                } else {
+                    bek
+                }
+            } else {
+                String::new()
+            };
+            (
+                b.allow_pdf_reader_toolbar,
+                b.allow_print,
+                b.proxy.clone(),
+                ck_val,
+                bek_val,
+            )
+        };
         let Some(ctx) = self.web_context.borrow().clone() else {
             return;
         };
-        // Fetch PDF with current WebKit session cookies via CookieManager, then render pages inline
+        // Fetch PDF with current WebKit session cookies + custom proxy + SEB CK/BEK headers
         if let Some(cm) = ctx.cookie_manager() {
             let tmp_dir = self
                 .config
@@ -3193,6 +3890,9 @@ impl SebAppShell {
                     let out = render_pdf_to_inline_html(
                         &url_t,
                         &cookie_hdr,
+                        &proxy_cfg,
+                        &ck_hdr,
+                        &bek_hdr,
                         &dir_t,
                         &pdf_t,
                         show_toolbar,
@@ -3204,15 +3904,15 @@ impl SebAppShell {
                 let base_url = pdf_url_owned.clone();
                 glib::timeout_add_local(Duration::from_millis(80), move || match rx.try_recv() {
                     Ok(Ok(html)) => {
-                        pane_c.web_view.load_html(&html, Some(&base_url));
+                        pane_c.load_inline_document(&html, &base_url);
                         glib::ControlFlow::Break
                     }
                     Ok(Err(err)) => {
                         let fallback = format!(
-                            "<!doctype html><html><body style=\"font-family:sans-serif;background:#f0f0f0;color:#000;padding:24px;\"><h3>PDF Viewer</h3><p>{}</p></body></html>",
+                            "<!doctype html><html><body style=\"font-family:sans-serif;background:#f0f0f0;color:#000;padding:24px;\"><h3>PDF Viewer</h3><p>{}</p><p><a href=\"seb-internal://back\" style=\"display:inline-block;text-decoration:none;color:#000;background:#f0f0f0;border:1px solid #b0b0b0;padding:6px 14px;border-radius:3px;\">&#x2B60; Back</a></p></body></html>",
                             html_escape(&err)
                         );
-                        pane_c.web_view.load_html(&fallback, Some(&base_url));
+                        pane_c.load_inline_document(&fallback, &base_url);
                         glib::ControlFlow::Break
                     }
                     Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
@@ -3234,10 +3934,10 @@ impl SebAppShell {
             }
         }
 
-        for c in self.lock_screen.children() {
-            self.lock_screen.remove(&c);
+        for c in self.lock_screen_box.children() {
+            self.lock_screen_box.remove(&c);
         }
-        let bg = self
+        let raw_bg = self
             .config
             .borrow()
             .settings
@@ -3245,30 +3945,41 @@ impl SebAppShell {
             .lock_screen
             .background_color
             .clone();
+        let bg = if raw_bg.trim().is_empty() {
+            "#b91c1c"
+        } else {
+            raw_bg.trim()
+        };
         let css = gtk::CssProvider::new();
         let _ = css.load_from_data(
-            format!("box {{ background-color: {bg}; color: white; }}").as_bytes(),
+            format!("widget {{ background-color: {bg}; color: #ffffff; }}").as_bytes(),
         );
         self.lock_screen
             .style_context()
-            .add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+            .add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_USER);
 
         let spacer1 = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let lbl = gtk::Label::new(Some(if message.is_empty() {
+        let lbl = gtk::Label::new(None);
+        let display_msg = if message.is_empty() {
             "Safe Exam Browser has been locked by the exam supervisor."
         } else {
             message
-        }));
+        };
+        lbl.set_markup(&format!(
+            "<span foreground='#ffffff' size='18000' weight='bold'>{}</span>",
+            glib::markup_escape_text(display_msg)
+        ));
+        lbl.set_justify(gtk::Justification::Center);
         lbl.set_line_wrap(true);
         let confirm_btn = gtk::Button::with_label("Confirm");
         confirm_btn.set_halign(gtk::Align::Center);
-        confirm_btn.set_size_request(140, 34);
+        confirm_btn.set_size_request(160, 38);
         let spacer2 = gtk::Box::new(gtk::Orientation::Vertical, 0);
 
-        self.lock_screen.pack_start(&spacer1, true, true, 0);
-        self.lock_screen.pack_start(&lbl, false, false, 10);
-        self.lock_screen.pack_start(&confirm_btn, false, false, 8);
-        self.lock_screen.pack_start(&spacer2, true, true, 0);
+        self.lock_screen_box.pack_start(&spacer1, true, true, 0);
+        self.lock_screen_box.pack_start(&lbl, false, false, 12);
+        self.lock_screen_box.pack_start(&confirm_btn, false, false, 10);
+        self.lock_screen_box.pack_start(&spacer2, true, true, 0);
 
         let srv_opt = self.server_client.borrow().clone();
         let ls = self.lock_screen.clone();
@@ -3284,8 +3995,10 @@ impl SebAppShell {
             ls.hide();
             ws.set_sensitive(true);
         });
+        self.window_overlay.reorder_overlay(&self.lock_screen, -1);
         self.lock_screen.set_no_show_all(false);
         self.lock_screen.show_all();
+        confirm_btn.grab_focus();
     }
 
     fn unlock_server_lock_screen(&self) {
@@ -3360,8 +4073,8 @@ impl SebAppShell {
             self.capture_proctoring_frame_now("Interval");
         }
 
-        // Enqueue Battery & Wi-Fi telemetry to SEB Server non-blockingly
-        if self.server_client.borrow().is_some() {
+        // Enqueue Battery & Wi-Fi telemetry to SEB Server non-blockingly (suppressed in --privacy-first mode!)
+        if !self.privacy_first.get() && self.server_client.borrow().is_some() {
             let mut enqueued = false;
             if let Ok(mut q) = self.pending_server_events.lock() {
                 if snap.battery.available {
@@ -3430,6 +4143,7 @@ impl SebAppShell {
             }
         }
         self.pane_mru_order.borrow_mut().clear();
+        self.additional_resource_panes.borrow_mut().clear();
         if let Some(tb) = self.taskbar.borrow_mut().take() {
             tb.remove_overlay(&self.window_overlay);
             self.outer_box.remove(&tb.root);
@@ -3606,6 +4320,8 @@ fn run_server_workflow(
     cfg: &mut SessionConfiguration,
     splash: &RuntimeSplash,
     current_admin_hash: &str,
+    privacy_first: bool,
+    custom_hostname: Option<&str>,
 ) -> Result<Option<ArcServer>, String> {
     let srv_cfg = cfg.settings.server.clone();
     let conn_browser_query = cfg.settings.browser.start_url_query.clone();
@@ -3624,12 +4340,15 @@ fn run_server_workflow(
                 request_attempt_interval_ms: srv_cfg.request_attempt_interval_ms,
                 timeout_ms: srv_cfg.request_timeout_ms,
             })?;
+            client.set_privacy_first(privacy_first);
+            client.set_custom_hostname(custom_hostname.map(str::to_string));
             client.discover_api()?;
             client.authenticate()?;
 
             splash.set_status("Retrieving available exams...");
             let hs = client.handshake("Linux", SEB_COMPATIBILITY_VERSION)?;
             let configured_exam_id = srv_cfg.exam_id.trim();
+            let mut cancelled = false;
             let selected = if !configured_exam_id.is_empty() {
                 hs.exams
                     .iter()
@@ -3645,8 +4364,19 @@ fn run_server_workflow(
             } else {
                 None
             }
-            .or_else(|| dialogs::show_exam_selector(None, &hs.exams))
-            .ok_or_else(|| "Exam selection cancelled.".to_string())?;
+            .or_else(|| {
+                let picked = dialogs::show_exam_selector(None, &hs.exams);
+                if picked.is_none() {
+                    cancelled = true;
+                }
+                picked
+            });
+            let Some(selected) = selected else {
+                if cancelled {
+                    return Err("__SEB_CANCELLED__".to_string());
+                }
+                return Err("Exam selection cancelled.".to_string());
+            };
 
             splash.set_status("Downloading exam configuration...");
             let raw = client.fetch_exam_configuration(&selected.id)?;
@@ -3682,6 +4412,9 @@ fn run_server_workflow(
 
         match result {
             Ok(client) => return Ok(Some(std::sync::Arc::new(std::sync::Mutex::new(client)))),
+            Err(err) if err == "__SEB_CANCELLED__" => {
+                return Err("Exam selection cancelled.".to_string());
+            }
             Err(err) => match dialogs::show_server_failure(None, &err, srv_cfg.perform_fallback) {
                 ServerFailureChoice::Retry => continue,
                 ServerFailureChoice::Fallback => {
@@ -3863,7 +4596,11 @@ fn apply_custom_proxy_to_wdm(
     wdm: &WebsiteDataManager,
     proxy: &seb_config::settings::ProxySettings,
 ) {
-    let ignore_refs: Vec<&str> = proxy.bypass_list.iter().map(|s| s.as_str()).collect();
+    let mut bypass: Vec<String> = proxy.bypass_list.clone();
+    if proxy.exclude_simple_hostnames && !bypass.iter().any(|b| b == "<local>") {
+        bypass.push("<local>".to_string());
+    }
+    let ignore_refs: Vec<&str> = bypass.iter().map(|s| s.as_str()).collect();
     let mut default_uri = None;
     for p in &proxy.proxies {
         if p.protocol == ProxyProtocol::Socks {
@@ -4090,13 +4827,94 @@ fn now_nanos() -> u128 {
 }
 
 fn build_blacklist(settings: &AppSettings) -> Vec<String> {
-    let extras: Vec<String> = settings
-        .applications
-        .blacklist
-        .iter()
-        .map(|b| b.executable_name.clone())
-        .collect();
+    let mut extras: Vec<String> = Vec::new();
+    for b in &settings.applications.blacklist {
+        if !b.executable_name.trim().is_empty() {
+            extras.push(b.executable_name.clone());
+        }
+        if !b.original_name.trim().is_empty()
+            && !b.original_name.eq_ignore_ascii_case(&b.executable_name)
+        {
+            extras.push(b.original_name.clone());
+        }
+    }
     merge_prohibited_list(&extras)
+}
+
+pub fn should_emit_log(configured: LogLevel, severity: &str) -> bool {
+    let msg_rank = match severity.to_ascii_uppercase().as_str() {
+        "ERROR" => 0,
+        "WARN" | "WARNING" => 1,
+        "INFO" => 2,
+        _ => 3,
+    };
+    let cfg_rank = match configured {
+        LogLevel::Error => 0,
+        LogLevel::Warning => 1,
+        LogLevel::Info => 2,
+        LogLevel::Debug => 3,
+    };
+    msg_rank <= cfg_rank
+}
+
+pub fn redact_sensitive_log_text(msg: &str, url_policy: UrlPolicy) -> String {
+    let mut out = msg.to_string();
+    // Redact user home path (e.g. /home/username -> ~)
+    if let Ok(home) = std::env::var("HOME") {
+        let h = home.trim_end_matches('/');
+        if !h.is_empty() && h != "/" {
+            out = out.replace(h, "~");
+        }
+    }
+    // Also redact any generic /home/<user> prefix
+    while let Some(pos) = out.find("/home/") {
+        let rest = &out[pos + 6..];
+        let end = rest
+            .find(|c: char| c == '/' || c.is_whitespace() || c == '\'' || c == '"' || c == ')')
+            .unwrap_or(rest.len());
+        if end == 0 {
+            break;
+        }
+        out.replace_range(pos..pos + 6 + end, "~");
+    }
+    // Redact sensitive URL query parameters (token, code, password, secret, nonce, state, jwt, pwd)
+    for key in [
+        "token=",
+        "access_token=",
+        "code=",
+        "password=",
+        "pwd=",
+        "secret=",
+        "nonce=",
+        "state=",
+        "jwt=",
+    ] {
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].to_ascii_lowercase().find(key) {
+            let start = search_from + rel + key.len();
+            let rest = &out[start..];
+            let end = rest
+                .find(|c: char| {
+                    c == '&' || c == '#' || c.is_whitespace() || c == '\'' || c == '"' || c == ')'
+                })
+                .unwrap_or(rest.len());
+            out.replace_range(start..start + end, "[REDACTED]");
+            search_from = start + "[REDACTED]".len();
+        }
+    }
+    // Hide full URLs in logs when UrlPolicy::Never
+    if url_policy == UrlPolicy::Never {
+        for scheme in ["https://", "http://", "sebs://", "seb://"] {
+            while let Some(pos) = out.find(scheme) {
+                let rest = &out[pos..];
+                let end = rest
+                    .find(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == ')' || c == '>')
+                    .unwrap_or(rest.len());
+                out.replace_range(pos..pos + end, "[URL-HIDDEN]");
+            }
+        }
+    }
+    out
 }
 
 fn compute_effective_bek(cfg: &SessionConfiguration) -> String {
@@ -4114,19 +4932,29 @@ fn compute_effective_bek(cfg: &SessionConfiguration) -> String {
     )
 }
 
-fn build_user_agent(settings: &AppSettings) -> String {
-    let base = if settings.browser.use_custom_user_agent
+fn build_user_agent(settings: &AppSettings, privacy_first: bool) -> String {
+    let mut ua = if settings.browser.use_custom_user_agent
         && !settings.browser.custom_user_agent.trim().is_empty()
     {
-        settings.browser.custom_user_agent.trim().to_string()
+        let base = settings.browser.custom_user_agent.trim();
+        if privacy_first {
+            format!("{base} SEB/{SEB_COMPATIBILITY_VERSION}")
+        } else {
+            format!("{base} SEB-Linux/{SEB_APPLICATION_VERSION} SEB/{SEB_COMPATIBILITY_VERSION}")
+        }
+    } else if privacy_first {
+        // Exact official Safe Exam Browser for Windows (3.10.2) Chromium User-Agent:
+        // completely hides Linux/X11/SEB-Linux while preserving SEB/3.10.2 compatibility.
+        format!(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 SEB/{SEB_COMPATIBILITY_VERSION}"
+        )
     } else {
         // Keep Version/17.0 instead of WebKitGTK's raw `Settings::new().user_agent()` (`Version/60.5`),
         // because Microsoft Entra SSO rejects/blocks cookies when `Version/60.5 Safari/605.1.15` is sent.
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15".to_string()
+        format!(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15 SEB-Linux/{SEB_APPLICATION_VERSION} SEB/{SEB_COMPATIBILITY_VERSION}"
+        )
     };
-    let mut ua = format!(
-        "{base} SEB-Linux/{SEB_APPLICATION_VERSION} SEB/{SEB_COMPATIBILITY_VERSION}"
-    );
     if !settings.browser.user_agent_suffix.trim().is_empty() {
         ua.push(' ');
         ua.push_str(settings.browser.user_agent_suffix.trim());
@@ -4186,9 +5014,13 @@ fn html_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_pdf_to_inline_html(
     pdf_url: &str,
     cookie_hdr: &str,
+    proxy: &seb_config::settings::ProxySettings,
+    ck_hdr: &str,
+    bek_hdr: &str,
     tmp_dir: &Path,
     pdf_path: &Path,
     show_toolbar: bool,
@@ -4202,12 +5034,39 @@ fn render_pdf_to_inline_html(
     }
     let _cleanup = TempDirCleanup(tmp_dir.to_path_buf());
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(20))
-        .build();
+    let mut builder = ureq::AgentBuilder::new().timeout(Duration::from_secs(20));
+    if proxy.policy == ProxyPolicy::Custom {
+        let want_https = pdf_url.to_ascii_lowercase().starts_with("https://");
+        let chosen = proxy
+            .proxies
+            .iter()
+            .find(|p| {
+                (want_https && p.protocol == ProxyProtocol::Https)
+                    || (!want_https && p.protocol == ProxyProtocol::Http)
+            })
+            .or_else(|| proxy.proxies.iter().find(|p| p.protocol == ProxyProtocol::Socks))
+            .or_else(|| proxy.proxies.first());
+        if let Some(p) = chosen {
+            let scheme = match p.protocol {
+                ProxyProtocol::Socks => "socks5",
+                ProxyProtocol::Ftp => "http",
+                ProxyProtocol::Http | ProxyProtocol::Https => "http",
+            };
+            if let Ok(uproxy) = ureq::Proxy::new(format_proxy_uri(scheme, p)) {
+                builder = builder.proxy(uproxy);
+            }
+        }
+    }
+    let agent = builder.build();
     let mut req = agent.get(pdf_url);
     if !cookie_hdr.is_empty() {
         req = req.set("Cookie", cookie_hdr);
+    }
+    if !ck_hdr.is_empty() {
+        req = req.set("X-SafeExamBrowser-ConfigKeyHash", ck_hdr);
+    }
+    if !bek_hdr.is_empty() {
+        req = req.set("X-SafeExamBrowser-RequestHash", bek_hdr);
     }
     let resp = req
         .call()
@@ -4219,7 +5078,15 @@ fn render_pdf_to_inline_html(
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Failed to read PDF document: {e}"))?;
     fs::write(pdf_path, &bytes).map_err(|e| format!("Failed to store temporary PDF: {e}"))?;
+    render_local_pdf_file_to_html(tmp_dir, pdf_path, show_toolbar, allow_print)
+}
 
+fn render_local_pdf_file_to_html(
+    tmp_dir: &Path,
+    pdf_path: &Path,
+    show_toolbar: bool,
+    allow_print: bool,
+) -> Result<String, String> {
     let prefix = tmp_dir.join("page");
     let status = std::process::Command::new("pdftoppm")
         .args(["-png", "-r", "130"])
@@ -4268,7 +5135,7 @@ fn render_pdf_to_inline_html(
             ""
         };
         format!(
-            "<div class=\"tb\"><span>PDF Viewer ({} pages)</span><div><button onclick=\"z(0.85)\">-</button><button onclick=\"z(1.18)\">+</button>{print_btn}</div></div>",
+            "<div class=\"tb\"><div><a href=\"seb-internal://back\" style=\"text-decoration:none;color:#000;background:#f0f0f0;border:1px solid #b0b0b0;padding:3px 10px;border-radius:3px;margin-right:8px;\">&#x2B60; Back</a><span>PDF Viewer ({} pages)</span></div><div><button onclick=\"z(0.85)\">-</button><button onclick=\"z(1.18)\">+</button>{print_btn}</div></div>",
             pages.len()
         )
     } else {
@@ -4285,15 +5152,32 @@ fn flush_proctoring_with_dialog(parent: &gtk::Window, client: &ScreenProctoringC
     if initial == 0 {
         return;
     }
-    let dlg = gtk::Dialog::new();
-    dlg.set_transient_for(Some(parent));
-    dlg.set_modal(true);
-    dlg.set_title("Screen Proctoring");
-    dlg.set_default_size(400, 140);
-    dlg.style_context().add_class("seb-dialog");
-    dialogs::make_window_frameless(&dlg);
 
-    let content = dlg.content_area();
+    // Pure frameless SEB in-window overlay card (zero native gtk::Dialog)
+    let card_box = gtk::EventBox::new();
+    card_box.set_visible_window(true);
+    card_box.style_context().add_class("seb-dialog");
+    card_box.set_halign(gtk::Align::Center);
+    card_box.set_valign(gtk::Align::Center);
+    card_box.set_size_request(420, -1);
+
+    let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let title_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    title_row.style_context().add_class("seb-titlebar");
+    title_row.set_size_request(-1, 26);
+    let icon_img = assets::image_from_bytes(assets::ICON_SEB_PNG, 15, 15);
+    icon_img.set_margin_end(6);
+    title_row.pack_start(&icon_img, false, false, 0);
+    let title_lbl = gtk::Label::new(Some("Screen Proctoring"));
+    title_lbl.set_xalign(0.0);
+    title_row.pack_start(&title_lbl, true, true, 0);
+    outer.pack_start(&title_row, false, false, 0);
+
+    let hairline = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    hairline.style_context().add_class("seb-hairline");
+    hairline.set_size_request(-1, 1);
+    outer.pack_start(&hairline, false, false, 0);
+
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 10);
     vbox.set_margin_top(16);
     vbox.set_margin_bottom(14);
@@ -4317,8 +5201,24 @@ fn flush_proctoring_with_dialog(parent: &gtk::Window, client: &ScreenProctoringC
     vbox.pack_start(&lbl, false, false, 0);
     vbox.pack_start(&pb, false, false, 0);
     vbox.pack_start(&force_btn, false, false, 4);
-    content.pack_start(&vbox, true, true, 0);
-    dlg.show_all();
+    outer.pack_start(&vbox, true, true, 0);
+    card_box.add(&outer);
+
+    let overlay_opt = parent
+        .child()
+        .and_then(|c| c.downcast::<gtk::Overlay>().ok());
+    let scrim = gtk::EventBox::new();
+    scrim.set_visible_window(true);
+    scrim.style_context().add_class("seb-modal-scrim");
+    scrim.set_halign(gtk::Align::Fill);
+    scrim.set_valign(gtk::Align::Fill);
+    scrim.add(&card_box);
+
+    if let Some(ref ov) = overlay_opt {
+        ov.add_overlay(&scrim);
+        ov.reorder_overlay(&scrim, -1);
+        scrim.show_all();
+    }
 
     let deadline = Instant::now() + Duration::from_secs(15);
     while !force_quit.get() && Instant::now() < deadline {
@@ -4336,5 +5236,799 @@ fn flush_proctoring_with_dialog(parent: &gtk::Window, client: &ScreenProctoringC
         }
         thread::sleep(Duration::from_millis(50));
     }
-    dlg.close();
+    if let Some(ref ov) = overlay_opt {
+        ov.remove(&scrim);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::applications::{resolve_executable, verify_binary_signature};
+    use crate::browser_pane::resolve_titlebar_text;
+    use crate::dialogs::{
+        build_verificator_qr_payload, format_dialog_dir_display, is_path_within_base,
+    };
+
+    #[test]
+    fn titlebar_text_respects_all_url_policies_and_suffix() {
+        assert_eq!(
+            resolve_titlebar_text(
+                UrlPolicy::Never,
+                "https://lms.example.edu/quiz",
+                "Midterm Exam",
+                true,
+                ""
+            ),
+            "Midterm Exam"
+        );
+        assert_eq!(
+            resolve_titlebar_text(
+                UrlPolicy::Always,
+                "https://lms.example.edu/quiz",
+                "Midterm Exam",
+                true,
+                "SEB"
+            ),
+            "https://lms.example.edu/quiz - SEB"
+        );
+        assert_eq!(
+            resolve_titlebar_text(
+                UrlPolicy::BeforeTitle,
+                "https://lms.example.edu/quiz",
+                "Safe Exam Browser",
+                false,
+                ""
+            ),
+            "https://lms.example.edu/quiz"
+        );
+        assert_eq!(
+            resolve_titlebar_text(
+                UrlPolicy::BeforeTitle,
+                "https://lms.example.edu/quiz",
+                "Course Home",
+                true,
+                "Exam"
+            ),
+            "Course Home - Exam"
+        );
+        assert_eq!(
+            resolve_titlebar_text(UrlPolicy::LoadError, "", "", false, ""),
+            "Safe Exam Browser"
+        );
+    }
+
+    #[test]
+    fn privacy_first_user_agent_matches_windows_seb() {
+        let settings = AppSettings::default();
+        let priv_ua = build_user_agent(&settings, true);
+        assert!(priv_ua.contains("Windows NT 10.0; Win64; x64"));
+        assert!(priv_ua.contains("SEB/3.10.2"));
+        assert!(!priv_ua.to_ascii_lowercase().contains("linux"));
+        assert!(!priv_ua.contains("X11"));
+
+        let std_ua = build_user_agent(&settings, false);
+        assert!(std_ua.contains("SEB-Linux/"));
+        assert!(std_ua.contains("SEB/3.10.2"));
+    }
+
+    #[test]
+    fn verificator_qr_payload_is_minimal_and_valid_qrcode() {
+        let payload = build_verificator_qr_payload("3.10.2", "ck123456", "bek987654");
+        let parsed: serde_json::Value = serde_json::from_str(&payload).expect("valid JSON");
+        assert_eq!(parsed["v"], "3.10.2");
+        assert_eq!(parsed["ck"], "ck123456");
+        assert_eq!(parsed["bek"], "bek987654");
+        assert!(parsed["s"].as_str().is_some_and(|s| s.len() == 32));
+        // Ensure zero personal machine/network keys are present
+        assert!(parsed.get("hostname").is_none());
+        assert!(parsed.get("user").is_none());
+        assert!(parsed.get("ip").is_none());
+        assert!(parsed.get("os").is_none());
+        let qr = qrcode::QrCode::new(payload.as_bytes()).expect("valid QR matrix");
+        assert!(qr.width() > 20);
+    }
+
+    #[test]
+    fn filesystem_sandbox_and_path_hiding() {
+        let base = std::env::temp_dir().join(format!("seb-fs-test-{}", std::process::id()));
+        let sub = base.join("sub");
+        let _ = fs::create_dir_all(&sub);
+        let inside_file = sub.join("answer.txt");
+        let _ = fs::write(&inside_file, b"ok");
+
+        assert!(is_path_within_base(&sub, &base));
+        assert!(is_path_within_base(&inside_file, &base));
+        assert!(!is_path_within_base(Path::new("/etc"), &base));
+        assert!(!is_path_within_base(&base.join(".."), &base));
+
+        let hidden = format_dialog_dir_display(&sub, &base, false);
+        assert_eq!(hidden, "./sub");
+        let shown = format_dialog_dir_display(&sub, &base, true);
+        assert!(shown.ends_with("/sub"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn log_level_filtering_and_sensitive_redaction() {
+        assert!(should_emit_log(LogLevel::Error, "ERROR"));
+        assert!(!should_emit_log(LogLevel::Error, "WARNING"));
+        assert!(should_emit_log(LogLevel::Warning, "WARNING"));
+        assert!(!should_emit_log(LogLevel::Warning, "INFO"));
+        assert!(should_emit_log(LogLevel::Info, "INFO"));
+        assert!(!should_emit_log(LogLevel::Info, "DEBUG"));
+        assert!(should_emit_log(LogLevel::Debug, "DEBUG"));
+
+        let raw = "Saved /home/alice/Downloads/a.pdf from https://lms.example.edu/cb?code=secret123&state=xyz&ok=1";
+        let redacted_visible = redact_sensitive_log_text(raw, UrlPolicy::Always);
+        assert!(!redacted_visible.contains("/home/alice"));
+        assert!(redacted_visible.contains("~/Downloads/a.pdf"));
+        assert!(!redacted_visible.contains("secret123"));
+        assert!(!redacted_visible.contains("state=xyz"));
+        assert!(redacted_visible.contains("code=[REDACTED]"));
+
+        let redacted_hidden = redact_sensitive_log_text(raw, UrlPolicy::Never);
+        assert!(!redacted_hidden.contains("lms.example.edu"));
+        assert!(redacted_hidden.contains("[URL-HIDDEN]"));
+    }
+
+    #[test]
+    fn external_app_signature_and_original_name_resolution() {
+        let tmp = std::env::temp_dir().join(format!("seb-app-sig-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let bin = tmp.join("calc_real");
+        let _ = fs::write(&bin, b"dummy-binary-bytes");
+        let digest = sha256_hex(b"dummy-binary-bytes");
+
+        assert!(verify_binary_signature(&bin, ""));
+        assert!(verify_binary_signature(&bin, &digest));
+        assert!(!verify_binary_signature(&bin, &"0".repeat(64)));
+
+        let found = resolve_executable(
+            &tmp.to_string_lossy(),
+            "missing_name",
+            "calc_real",
+        );
+        assert_eq!(found.as_deref(), Some(bin.as_path()));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore]
+    fn visual_capture_all_popups_and_dialogs() {
+        let out_dir = PathBuf::from(
+            std::env::var("SEB_VISUAL_OUT_DIR").expect("SEB_VISUAL_OUT_DIR must be set"),
+        );
+        let test_url =
+            std::env::var("SEB_VISUAL_URL").unwrap_or_else(|_| "about:blank".to_string());
+
+        crate::i18n::init_language(Some("id"));
+        assert!(gtk::init().is_ok());
+        crate::style::install_light_theme();
+
+        let tmp_cfg = out_dir.join("scratch/visual_harness.seb");
+        let tmp_upload = out_dir.join("scratch/sandbox_uploads");
+        let _ = fs::create_dir_all(&tmp_upload);
+        let _ = fs::write(tmp_upload.join("jawaban_ujian.pdf"), b"%PDF-1.4 demo");
+        let _ = fs::write(tmp_upload.join("catatan.txt"), b"hello");
+
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>startURL</key><string>{test_url}</string>
+  <key>enableBrowserWindowToolbar</key><true/>
+  <key>showReloadButton</key><true/>
+  <key>browserWindowAllowReload</key><true/>
+  <key>allowBrowsingBackForward</key><true/>
+  <key>browserWindowAllowAddressBar</key><false/>
+  <key>allowFind</key><true/>
+  <key>enableZoomPage</key><true/>
+  <key>allowDeveloperConsole</key><true/>
+  <key>allowUploads</key><true/>
+  <key>allowCustomDownUploadLocation</key><false/>
+  <key>browserShowFileSystemElementPath</key><false/>
+  <key>downloadDirectoryOSX</key><string>{}</string>
+  <key>showSideMenu</key><true/>
+  <key>showTaskBar</key><true/>
+  <key>showQRVerifyButton</key><true/>
+  <key>permittedProcesses</key>
+  <array>
+    <dict>
+      <key>os</key><integer>1</integer>
+      <key>active</key><true/>
+      <key>title</key><string>Kalkulator Ujian</string>
+      <key>executable</key><string>true</string>
+      <key>path</key><string>/usr/bin</string>
+      <key>iconInTaskbar</key><true/>
+    </dict>
+  </array>
+</dict></plist>"#,
+            tmp_upload.display()
+        );
+        fs::write(&tmp_cfg, xml.as_bytes()).expect("write harness seb");
+
+        let shell = SebAppShell::launch(LaunchOptions {
+            resource: Some(tmp_cfg.to_string_lossy().to_string()),
+            dev_bypass: true,
+            strict_lockdown: false,
+            privacy_first: true,
+            custom_hostname: None,
+            log_level_override: None,
+            log_file_path: None,
+        })
+        .expect("launch shell");
+
+        let pump = |ms: u64| {
+            let deadline = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < deadline {
+                while gtk::events_pending() {
+                    gtk::main_iteration_do(false);
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        };
+
+        let save_win = |win: &gtk::Window, name: &str| {
+            let alloc = win.allocation();
+            let w = alloc.width().max(1);
+            let h = alloc.height().max(1);
+            let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).unwrap();
+            {
+                let cr = cairo::Context::new(&surf).unwrap();
+                win.draw(&cr);
+            }
+            surf.flush();
+            let pb = gdk::pixbuf_get_from_surface(&surf, 0, 0, w, h).unwrap();
+            pb.savev(out_dir.join(name), "png", &[]).unwrap();
+        };
+
+        pump(1200);
+
+        // 1. Menu Popup (☰)
+        if let Some(p) = shell.active_pane() {
+            p.toggle_menu_popup();
+            pump(250);
+            save_win(&shell.window, "test_08_menu_popup.png");
+            p.close_menu_popup();
+
+            // 2. Find Bar
+            p.toggle_find_bar();
+            pump(250);
+            save_win(&shell.window, "test_09_find_bar.png");
+            p.close_find_bar();
+        }
+
+        // 3. Action Center (+ Permitted External Applications!)
+        shell.toggle_action_center();
+        pump(350);
+        save_win(&shell.window, "test_10_action_center_apps.png");
+        if let Some(ref ac) = *shell.action_center.borrow() {
+            ac.hide();
+        }
+        pump(150);
+
+        // 4. Verificator QR Dialog (capture from inside nested modal loop, then close)
+        {
+            let win_c = shell.window.clone();
+            let out_c = out_dir.clone();
+            glib::timeout_add_local_once(Duration::from_millis(300), move || {
+                let alloc = win_c.allocation();
+                let w = alloc.width().max(1);
+                let h = alloc.height().max(1);
+                let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).unwrap();
+                {
+                    let cr = cairo::Context::new(&surf).unwrap();
+                    win_c.draw(&cr);
+                }
+                surf.flush();
+                let pb = gdk::pixbuf_get_from_surface(&surf, 0, 0, w, h).unwrap();
+                pb.savev(out_c.join("test_11_verificator_qr.png"), "png", &[])
+                    .unwrap();
+                dialogs::dismiss_active_modal();
+            });
+            shell.show_verificator();
+        }
+        pump(150);
+
+        // 5. Sandboxed FileSystemDialog (allowCustomDownUploadLocation=false & show_full_path=false)
+        {
+            let win_c = shell.window.clone();
+            let out_c = out_dir.clone();
+            glib::timeout_add_local_once(Duration::from_millis(300), move || {
+                let alloc = win_c.allocation();
+                let w = alloc.width().max(1);
+                let h = alloc.height().max(1);
+                let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).unwrap();
+                {
+                    let cr = cairo::Context::new(&surf).unwrap();
+                    win_c.draw(&cr);
+                }
+                surf.flush();
+                let pb = gdk::pixbuf_get_from_surface(&surf, 0, 0, w, h).unwrap();
+                pb.savev(
+                    out_c.join("test_12_sandboxed_file_dialog.png"),
+                    "png",
+                    &[],
+                )
+                .unwrap();
+                dialogs::dismiss_active_modal();
+            });
+            let _ = dialogs::show_upload_file_chooser(
+                Some(&shell.window),
+                &tmp_upload,
+                false,
+                false,
+                false,
+                &[],
+            );
+        }
+
+        shell.window.hide();
+        shell.lockdown.borrow_mut().stop();
+        shell.power_inhibitor.borrow_mut().stop();
+    }
+
+    #[test]
+    #[ignore]
+    fn verify_load_error_back_navigation_live() {
+        let test_url = std::env::var("SEB_TEST_CONFIG_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:8765/config/standard.seb".to_string());
+        if gtk::init().is_err() {
+            panic!("gtk::init failed");
+        }
+        crate::i18n::init_language(Some("id"));
+        crate::style::install_light_theme();
+
+        let shell = SebAppShell::launch(LaunchOptions {
+            resource: Some(test_url),
+            dev_bypass: true,
+            strict_lockdown: false,
+            privacy_first: false,
+            custom_hostname: None,
+            log_level_override: None,
+            log_file_path: None,
+        })
+        .expect("launch shell");
+
+        let pump = |ms: u64| {
+            let deadline = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < deadline {
+                while gtk::events_pending() {
+                    gtk::main_iteration_do(false);
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        };
+
+        pump(1200);
+        let pane = shell.active_pane().expect("active pane");
+        let initial = pane.web_view.uri().map(|u| u.to_string()).unwrap_or_default();
+        eprintln!("[back-test] initial uri = {initial}");
+        assert!(initial.starts_with("http://127.0.0.1:8765/"));
+
+        // 1. Trigger connection refused load error
+        pane.web_view.load_uri("http://127.0.0.1:1/port-tertutup");
+        pump(900);
+        let err_title = pane.title();
+        eprintln!("[back-test] on error title = {err_title}");
+        assert!(err_title.contains("Gagal Memuat"), "expected load error title, got {err_title}");
+
+        // 2. Click in-page Back button (`<a href="seb-internal://back">`)
+        pane.web_view.run_javascript(
+            "document.querySelector('a[href=\"seb-internal://back\"]').click();",
+            gio::Cancellable::NONE,
+            |_| {},
+        );
+        pump(900);
+        let after_btn = pane.web_view.uri().map(|u| u.to_string()).unwrap_or_default();
+        eprintln!("[back-test] after in-page Back click = {after_btn}");
+        assert!(
+            after_btn.starts_with("http://127.0.0.1:8765/"),
+            "in-page Back failed to return! uri={after_btn}"
+        );
+
+        // 3. Trigger connection refused again and click toolbar Back (`pane.go_back()`)
+        pane.web_view.load_uri("http://127.0.0.1:1/port-tertutup");
+        pump(900);
+        pane.go_back();
+        pump(900);
+        let after_toolbar = pane.web_view.uri().map(|u| u.to_string()).unwrap_or_default();
+        eprintln!("[back-test] after toolbar go_back() = {after_toolbar}");
+        assert!(
+            after_toolbar.starts_with("http://127.0.0.1:8765/"),
+            "toolbar Back failed to return! uri={after_toolbar}"
+        );
+
+        shell.window.hide();
+        shell.lockdown.borrow_mut().stop();
+        shell.power_inhibitor.borrow_mut().stop();
+    }
+
+    #[test]
+    #[ignore]
+    fn verify_goal_all_five_fixes() {
+        let out_dir = PathBuf::from(
+            std::env::var("SEB_VISUAL_OUT_DIR")
+                .expect("SEB_VISUAL_OUT_DIR required"),
+        );
+        if gtk::init().is_err() {
+            panic!("gtk::init failed");
+        }
+        crate::i18n::init_language(Some("id"));
+        crate::style::install_light_theme();
+
+        let shell = SebAppShell::launch(LaunchOptions {
+            resource: Some("http://127.0.0.1:8765/config/sandbox.seb".to_string()),
+            dev_bypass: true,
+            strict_lockdown: false,
+            privacy_first: false,
+            custom_hostname: None,
+            log_level_override: None,
+            log_file_path: None,
+        })
+        .expect("launch sandbox.seb");
+
+        let pump = |ms: u64| {
+            let deadline = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < deadline {
+                while gtk::events_pending() {
+                    gtk::main_iteration_do(false);
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        };
+
+        let save_win = |win: &gtk::Window, name: &str| {
+            let alloc = win.allocation();
+            let w = alloc.width().max(1);
+            let h = alloc.height().max(1);
+            let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).unwrap();
+            {
+                let cr = cairo::Context::new(&surf).unwrap();
+                win.draw(&cr);
+            }
+            surf.flush();
+            let pb = gdk::pixbuf_get_from_surface(&surf, 0, 0, w, h).unwrap();
+            pb.savev(out_dir.join(name), "png", &[]).unwrap();
+        };
+
+        pump(1500);
+
+        // 1A. Taskbar active indicator: Additional Resource (`Lembar Rumus Matematika`) active!
+        save_win(&shell.window, "goal_02_taskbar_resource_active.png");
+
+        // 1B. Switch focus back to Main Browser Window -> Taskbar blue bar switches cleanly!
+        let main_id = shell
+            .panes
+            .borrow()
+            .iter()
+            .find(|p| p.is_main)
+            .map(|p| p.id)
+            .expect("main pane");
+        shell.focus_pane(main_id);
+        pump(300);
+        save_win(&shell.window, "goal_03_taskbar_browser_active.png");
+
+        // 2. Verify JS `window.print()` opens custom frameless SEB Print modal (NOT native GtkPrintUnixDialog!)
+        {
+            let win_c = shell.window.clone();
+            let out_c = out_dir.clone();
+            if let Some(main_pane) = shell.active_pane() {
+                main_pane.web_view.run_javascript(
+                    "window.print();",
+                    gio::Cancellable::NONE,
+                    |_| {},
+                );
+            }
+            glib::timeout_add_local_once(Duration::from_millis(450), move || {
+                let alloc = win_c.allocation();
+                let w = alloc.width().max(1);
+                let h = alloc.height().max(1);
+                let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).unwrap();
+                {
+                    let cr = cairo::Context::new(&surf).unwrap();
+                    win_c.draw(&cr);
+                }
+                surf.flush();
+                let pb = gdk::pixbuf_get_from_surface(&surf, 0, 0, w, h).unwrap();
+                pb.savev(out_c.join("goal_04_window_print_modal.png"), "png", &[])
+                    .unwrap();
+                dialogs::dismiss_active_modal();
+            });
+            pump(900);
+        }
+
+        // 3. Multi-window + Menu Popup + Floating Camera PiP Screen Proctoring Capture + WebRTC check!
+        {
+            let mut cfg = shell.config.borrow_mut();
+            cfg.settings.proctoring.enabled = true;
+            cfg.settings.proctoring.show_disclaimer = false;
+            cfg.settings.proctoring.receive_video = true;
+            cfg.settings.proctoring.receive_audio = true;
+            let sp = &mut cfg.settings.proctoring.screen_proctoring;
+            sp.enabled = true;
+            sp.service_url = "http://127.0.0.1:8765/proctoring".to_string();
+            sp.client_id = "local-test-client".to_string();
+            sp.client_secret = "local-test-secret".to_string();
+            sp.group_id = "goal-verify".to_string();
+            sp.image_downscaling = 1.0;
+        }
+        shell.proctoring_disclaimer_accepted.set(true);
+        shell.start_screen_proctoring(None);
+        // Bring sub-window visible alongside main window + open floating camera PiP (?demo=1)
+        shell.open_additional_resource(0);
+        shell.start_live_proctoring(&seb_server::ProctoringInstructionData {
+            provider: 1,
+            method: 1,
+            service_url: "http://127.0.0.1:8765/proctor-cam".to_string(),
+            room_name: "ruang-ujian-lokal?demo=1".to_string(),
+            ..Default::default()
+        });
+        pump(1200);
+        // Open Menu Popup (☰) on the additional resource window so popup window + floating PiP + menu are all captured!
+        if let Some(p) = shell.panes.borrow().iter().find(|p| p.is_main).cloned() {
+            p.toggle_menu_popup();
+        }
+        pump(250);
+        shell.capture_proctoring_frame_now("Goal multi-window + popup + PiP capture");
+        pump(1200);
+
+        // 4. Verify live WebRTC SDP offer -> answer -> ICE exchange between SEB sender and /admin viewer!
+        if let Some(p) = shell.panes.borrow().iter().find(|p| p.is_main).cloned() {
+            p.close_menu_popup();
+            p.web_view.load_uri("http://127.0.0.1:8765/admin");
+        }
+        pump(3200);
+
+        if let Some(proc_client) = shell.proctoring.borrow_mut().take() {
+            proc_client.stop();
+        }
+        shell.window.hide();
+        shell.lockdown.borrow_mut().stop();
+        shell.power_inhibitor.borrow_mut().stop();
+    }
+
+    #[test]
+    #[ignore]
+    fn verify_zero_native_gtk_popups() {
+        let out_dir = PathBuf::from(
+            std::env::var("SEB_SHOT_DIR").unwrap_or_else(|_| "/tmp/seb-visual-shots".into()),
+        );
+        let _ = std::fs::create_dir_all(&out_dir);
+        if gtk::init().is_err() {
+            panic!("gtk::init failed");
+        }
+        crate::i18n::init_language(Some("id"));
+        crate::style::install_light_theme();
+
+        let shell = SebAppShell::launch(LaunchOptions {
+            resource: Some("http://127.0.0.1:8765/config/standard.seb".to_string()),
+            dev_bypass: true,
+            strict_lockdown: false,
+            privacy_first: false,
+            custom_hostname: None,
+            log_level_override: None,
+            log_file_path: None,
+        })
+        .expect("launch standard.seb");
+
+        let pump = |ms: u64| {
+            let deadline = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < deadline {
+                while gtk::events_pending() {
+                    gtk::main_iteration_do(false);
+                }
+                thread::sleep(Duration::from_millis(12));
+            }
+        };
+        let save_win = |win: &gtk::Window, name: &str| {
+            win.check_resize();
+            while gtk::events_pending() {
+                gtk::main_iteration_do(false);
+            }
+            win.check_resize();
+            let alloc = win.allocation();
+            let w = alloc.width().max(64);
+            let h = alloc.height().max(64);
+            let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).unwrap();
+            {
+                let cr = cairo::Context::new(&surf).unwrap();
+                win.draw(&cr);
+            }
+            surf.flush();
+            let pb = gdk::pixbuf_get_from_surface(&surf, 0, 0, w, h).unwrap();
+            pb.savev(out_dir.join(name), "png", &[]).unwrap();
+        };
+
+        pump(1200);
+
+        // 1. Custom in-pane SEB Right-Click Context Menu (zero native GtkMenu)
+        if let Some(p) = shell.panes.borrow().iter().find(|p| p.is_main).cloned() {
+            p.show_custom_context_menu(
+                &p.web_view,
+                320,
+                180,
+                true,
+                true,
+                Some("http://127.0.0.1:8765/subpage".into()),
+                true,
+            );
+            assert!(p.is_any_popup_visible(), "Custom context menu must be active");
+            pump(250);
+            save_win(&shell.window, "goal_07_context_menu.png");
+            p.close_web_popup();
+            assert!(!p.is_any_popup_visible(), "Custom context menu must dismiss cleanly");
+        }
+
+        // 2. Custom frameless SEB Color Picker modal (replaces native GtkColorChooserDialog)
+        {
+            let win_c = shell.window.clone();
+            let out_c = out_dir.clone();
+            glib::timeout_add_local_once(Duration::from_millis(450), move || {
+                let alloc = win_c.allocation();
+                let w = alloc.width().max(64);
+                let h = alloc.height().max(64);
+                let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).unwrap();
+                {
+                    let cr = cairo::Context::new(&surf).unwrap();
+                    win_c.draw(&cr);
+                }
+                surf.flush();
+                let pb = gdk::pixbuf_get_from_surface(&surf, 0, 0, w, h).unwrap();
+                pb.savev(out_c.join("goal_06_color_picker.png"), "png", &[]).unwrap();
+                dialogs::dismiss_active_modal();
+            });
+            let _ = dialogs::show_color_chooser_dialog(
+                Some(&shell.window),
+                gdk::RGBA::new(0.118, 0.565, 1.0, 1.0),
+            );
+        }
+        pump(200);
+
+        // 3. Docked WebInspector / DevTools inside SEB pane (zero detached native OS GTK window)
+        {
+            use webkit2gtk::WebInspectorExt;
+            if let Some(p) = shell.panes.borrow().iter().find(|p| p.is_main).cloned() {
+                p.open_dev_tools();
+                pump(700);
+                save_win(&shell.window, "goal_08_docked_devtools.png");
+                if let Some(insp) = p.web_view.inspector() {
+                    insp.close();
+                }
+            }
+        }
+
+        shell.window.hide();
+        shell.lockdown.borrow_mut().stop();
+        shell.power_inhibitor.borrow_mut().stop();
+    }
+
+    #[test]
+    #[ignore]
+    fn verify_in_seb_calculator_and_window_switching() {
+        let out_dir = PathBuf::from(
+            std::env::var("SEB_SHOT_DIR").unwrap_or_else(|_| "/tmp/seb-visual-shots".into()),
+        );
+        let _ = std::fs::create_dir_all(&out_dir);
+        if gtk::init().is_err() {
+            panic!("gtk::init failed");
+        }
+        crate::i18n::init_language(Some("id"));
+        crate::style::install_light_theme();
+
+        let shell = SebAppShell::launch(LaunchOptions {
+            resource: Some("http://127.0.0.1:8765/config/sandbox.seb".to_string()),
+            dev_bypass: true,
+            strict_lockdown: false,
+            privacy_first: false,
+            custom_hostname: None,
+            log_level_override: None,
+            log_file_path: None,
+        })
+        .expect("launch sandbox.seb");
+
+        let pump = |ms: u64| {
+            let deadline = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < deadline {
+                while gtk::events_pending() {
+                    gtk::main_iteration_do(false);
+                }
+                thread::sleep(Duration::from_millis(12));
+            }
+        };
+        let save_win = |win: &gtk::Window, name: &str| {
+            win.check_resize();
+            while gtk::events_pending() {
+                gtk::main_iteration_do(false);
+            }
+            win.check_resize();
+            let alloc = win.allocation();
+            let w = alloc.width().max(64);
+            let h = alloc.height().max(64);
+            let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).unwrap();
+            {
+                let cr = cairo::Context::new(&surf).unwrap();
+                win.draw(&cr);
+            }
+            surf.flush();
+            let pb = gdk::pixbuf_get_from_surface(&surf, 0, 0, w, h).unwrap();
+            pb.savev(out_dir.join(name), "png", &[]).unwrap();
+        };
+
+        pump(1200);
+
+        // Verify zero external GTK processes in sandbox.seb
+        assert!(
+            shell.app_manager.borrow().apps.is_empty(),
+            "Calculator must run natively inside SEB, not as external GTK process"
+        );
+
+        let main_id = shell
+            .panes
+            .borrow()
+            .iter()
+            .find(|p| p.is_main)
+            .expect("main pane")
+            .id;
+
+        // Open Kalkulator (additionalResource index 1) -> compact 360x480 floating SEB window!
+        shell.open_additional_resource(1);
+        pump(900);
+        let calc_id = *shell
+            .additional_resource_panes
+            .borrow()
+            .get(&1)
+            .expect("calculator pane id");
+        assert_eq!(shell.active_pane_id.get(), calc_id);
+        let calc_pane = shell
+            .panes
+            .borrow()
+            .iter()
+            .find(|p| p.id == calc_id)
+            .cloned()
+            .expect("calc pane");
+        assert_eq!(calc_pane.current_rect.borrow().w, 360);
+        assert_eq!(calc_pane.current_rect.borrow().h, 450);
+
+        // Simulate Numpad calculation (8 * 9 =) inside the in-SEB Calculator WebView!
+        calc_pane.web_view.run_javascript(
+            "['8','×','9','='].forEach(k => handleInput(k));",
+            gio::Cancellable::NONE,
+            |_| {},
+        );
+        pump(300);
+        save_win(&shell.window, "goal_09_in_seb_calculator.png");
+
+        // Switch windows: Main Browser -> Lembar Rumus Matematika -> back to Kalkulator!
+        shell.focus_pane(main_id);
+        pump(250);
+        assert_eq!(shell.active_pane_id.get(), main_id);
+        assert!(
+            shell.panes.borrow().iter().any(|p| p.id == calc_id),
+            "Calculator must NOT disappear when switching to Main Browser!"
+        );
+
+        shell.open_additional_resource(0);
+        pump(250);
+        assert_ne!(shell.active_pane_id.get(), calc_id);
+        assert!(
+            shell.panes.borrow().iter().any(|p| p.id == calc_id),
+            "Calculator must NOT disappear when switching to Formula Sheet!"
+        );
+
+        // Switch back to Kalkulator via taskbar button -> brings SAME Calculator pane back to front!
+        let pane_count_before = shell.panes.borrow().len();
+        shell.open_additional_resource(1);
+        pump(300);
+        assert_eq!(shell.panes.borrow().len(), pane_count_before, "No duplicate Calculator pane");
+        assert_eq!(shell.active_pane_id.get(), calc_id);
+        assert!(calc_pane.root.is_visible());
+        save_win(&shell.window, "goal_10_calculator_after_switch.png");
+
+        shell.window.hide();
+        shell.lockdown.borrow_mut().stop();
+        shell.power_inhibitor.borrow_mut().stop();
+    }
 }
