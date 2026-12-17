@@ -2,6 +2,18 @@
 
 All notable changes to **Safe Exam Browser for Linux (Rust)** are documented in this file.
 
+## [v0.6.6] - 2026-12-17
+
+### Fixed
+- Fixed `RefCell already borrowed` panic when closing or selecting items in custom in-pane `<select>` / WebView popups by releasing `active_web_popup` borrow before emitting WebKit `close`/`activate_item` signals (`819903b`).
+- Fixed `gtk_widget_draw: assertion '!widget->priv->alloc_needed' failed` critical warning during Screen Proctoring captures and taskbar/switcher previews by flushing GTK layout (`check_resize()`) before every Cairo draw (`819903b`).
+- Included active in-pane web popups (`<select>` dropdowns and custom context menus) in Screen Proctoring overlay compositing (`819903b`).
+
+### Key Commits
+- `819903b` `fix(browser): prevent RefCell re-entrancy panic on web popups and flush GTK layout before Cairo draw`
+
+---
+
 ## [v0.6.5] - 2026-12-17
 
 ### Added

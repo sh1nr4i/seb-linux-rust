@@ -5,7 +5,7 @@
 </div>
 
 > [!NOTE]
-> **Stable Release (`v0.6.5`)**: Full SEB exam flows, Moodle `.seb` reconfiguration, SEB Server, Screen Proctoring, Live Video Proctoring, custom frameless UI chrome, and kernel-level anti-cheat lockdown across Wayland and X11 Linux desktops. Please report any issues you encounter.
+> **Stable Release (`v0.6.6`)**: Full SEB exam flows, Moodle `.seb` reconfiguration, SEB Server, Screen Proctoring, Live Video Proctoring, custom frameless UI chrome, and kernel-level anti-cheat lockdown across Wayland and X11 Linux desktops. Please report any issues you encounter.
 
 ## Overview
 
@@ -37,11 +37,11 @@ Pre-built packages for **`x86_64` (amd64)** and **`ARM64` (aarch64)** are publis
 
 - **Debian / Ubuntu (`.deb`)**:
   ```bash
-  sudo apt install ./safe-exam-browser_0.6.5_amd64.deb
+  sudo apt install ./safe-exam-browser_0.6.6_amd64.deb
   ```
 - **Fedora / RHEL (`.rpm`)**:
   ```bash
-  sudo dnf install ./safe-exam-browser-0.6.5-1.*.x86_64.rpm
+  sudo dnf install ./safe-exam-browser-0.6.6-1.*.x86_64.rpm
   ```
 - **Arch Linux (`PKGBUILD`)**:
   ```bash
@@ -49,8 +49,8 @@ Pre-built packages for **`x86_64` (amd64)** and **`ARM64` (aarch64)** are publis
   ```
 - **Universal Linux Tarball (`.tar.gz`)**:
   ```bash
-  tar -xzf safe-exam-browser-0.6.5-linux-x86_64.tar.gz
-  cd safe-exam-browser-0.6.5-linux-x86_64
+  tar -xzf safe-exam-browser-0.6.6-linux-x86_64.tar.gz
+  cd safe-exam-browser-0.6.6-linux-x86_64
   sudo ./install.sh
   ```
 
