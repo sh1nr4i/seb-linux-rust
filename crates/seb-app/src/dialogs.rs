@@ -1,4 +1,5 @@
 use crate::assets;
+use crate::i18n::{self, TextKey};
 use gtk::prelude::*;
 use seb_server::ExamInfo;
 use std::cell::{Cell, RefCell};
@@ -8,6 +9,19 @@ use std::rc::Rc;
 thread_local! {
     static MAIN_OVERLAY: RefCell<Option<glib::WeakRef<gtk::Overlay>>> = const { RefCell::new(None) };
     static MODAL_DEPTH: Cell<usize> = const { Cell::new(0) };
+    #[cfg(test)]
+    static ACTIVE_MODAL_LOOPS: RefCell<Vec<Rc<glib::MainLoop>>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub fn dismiss_active_modal() {
+    ACTIVE_MODAL_LOOPS.with(|loops| {
+        if let Some(lp) = loops.borrow().last() {
+            if lp.is_running() {
+                lp.quit();
+            }
+        }
+    });
 }
 
 pub fn register_main_overlay(overlay: &gtk::Overlay) {
@@ -26,15 +40,20 @@ pub fn make_window_frameless<W: IsA<gtk::Window>>(window: &W) {
     window.set_decorated(true);
 }
 
-pub fn is_modal_active() -> bool {
-    MODAL_DEPTH.with(|d| d.get() > 0)
+/// Suppresses native GTK right-click `GtkMenu` popups (Cut/Copy/Paste/Input Methods/Insert Emoji)
+/// on `gtk::Entry` and `gtk::TextView` widgets so SEB never opens native OS GTK context menus.
+pub fn disable_native_popup_menu<W: IsA<gtk::Widget>>(widget: &W) {
+    widget.connect_button_press_event(|_, ev| {
+        if ev.button() == 3 {
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
 }
 
-/// Marks an external GTK modal dialog (such as `PrintOperation::run_dialog`) as active
-/// so AntiCheat focus-loss monitoring does not warn while the user interacts with it.
-pub fn with_external_modal<R, F: FnOnce() -> R>(f: F) -> R {
-    let _guard = ModalDepthGuard::enter();
-    f()
+pub fn is_modal_active() -> bool {
+    MODAL_DEPTH.with(|d| d.get() > 0)
 }
 
 struct ModalDepthGuard {
@@ -319,6 +338,7 @@ impl SebModal {
                 let sig_id = key_source.connect_key_press_event(move |win, ev| handle_key(win, ev));
                 card.connect_button_press_event(|_, _| glib::Propagation::Stop);
                 parent_overlay.add_overlay(&scrim);
+                parent_overlay.reorder_overlay(&scrim, -1);
                 scrim.show_all();
                 if let Some(w) = initial_focus {
                     w.grab_focus();
@@ -333,7 +353,13 @@ impl SebModal {
                     def_btn.grab_focus();
                     def_btn.style_context().add_class("seb-btn-focused");
                 }
+                #[cfg(test)]
+                ACTIVE_MODAL_LOOPS.with(|loops| loops.borrow_mut().push(Rc::clone(&loop_rc)));
                 loop_rc.run();
+                #[cfg(test)]
+                ACTIVE_MODAL_LOOPS.with(|loops| {
+                    loops.borrow_mut().pop();
+                });
                 key_source.disconnect(sig_id);
                 parent_overlay.remove(&scrim);
                 res.get()
@@ -360,7 +386,13 @@ impl SebModal {
                     def_btn.style_context().add_class("seb-btn-focused");
                 }
                 win.present();
+                #[cfg(test)]
+                ACTIVE_MODAL_LOOPS.with(|loops| loops.borrow_mut().push(Rc::clone(&loop_rc)));
                 loop_rc.run();
+                #[cfg(test)]
+                ACTIVE_MODAL_LOOPS.with(|loops| {
+                    loops.borrow_mut().pop();
+                });
                 win.hide();
                 unsafe {
                     win.destroy();
@@ -409,16 +441,10 @@ impl RuntimeSplash {
         let title = gtk::Label::new(None);
         title.set_markup("<span size='26000' weight='bold'>Safe Exam Browser</span>");
         title.set_xalign(0.0);
-        let sub = gtk::Label::new(Some(
-            "Preparing the secure exam session and browser environment.",
-        ));
-        sub.set_xalign(0.0);
-        sub.style_context().add_class("seb-secondary-text");
         let ver = gtk::Label::new(Some(&format!("Version {version}")));
         ver.set_xalign(0.0);
         ver.style_context().add_class("seb-secondary-text");
         left_col.pack_start(&title, false, false, 0);
-        left_col.pack_start(&sub, false, false, 0);
         left_col.pack_start(&ver, false, false, 4);
         top_row.pack_start(&left_col, true, true, 0);
 
@@ -611,6 +637,7 @@ pub fn show_message(parent: Option<&gtk::Window>, title: &str, text: &str, is_er
         scroll.set_min_content_height(110);
         scroll.set_max_content_height(220);
         let tv = gtk::TextView::new();
+        disable_native_popup_menu(&tv);
         tv.set_editable(false);
         tv.set_monospace(true);
         tv.set_wrap_mode(gtk::WrapMode::WordChar);
@@ -676,6 +703,7 @@ pub fn prompt_password(parent: Option<&gtk::Window>, title: &str, prompt: &str) 
     dlg.body.pack_start(&label, false, false, 0);
 
     let entry = gtk::Entry::new();
+    disable_native_popup_menu(&entry);
     entry.set_visibility(false);
     entry.set_width_chars(34);
     let captured = Rc::new(RefCell::new(String::new()));
@@ -718,6 +746,7 @@ pub fn prompt_text(
     dlg.body.pack_start(&label, false, false, 0);
 
     let entry = gtk::Entry::new();
+    disable_native_popup_menu(&entry);
     entry.set_text(default_value);
     entry.set_width_chars(36);
     let captured = Rc::new(RefCell::new(default_value.to_string()));
@@ -759,6 +788,7 @@ pub fn prompt_credentials(
     dlg.body.pack_start(&lbl, false, false, 0);
 
     let user_entry = gtk::Entry::new();
+    disable_native_popup_menu(&user_entry);
     user_entry.set_placeholder_text(Some("Username"));
     let cap_u = Rc::new(RefCell::new(String::new()));
     {
@@ -768,6 +798,7 @@ pub fn prompt_credentials(
     dlg.body.pack_start(&user_entry, false, false, 0);
 
     let pass_entry = gtk::Entry::new();
+    disable_native_popup_menu(&pass_entry);
     pass_entry.set_placeholder_text(Some("Password"));
     pass_entry.set_visibility(false);
     let cap_p = Rc::new(RefCell::new(String::new()));
@@ -923,14 +954,6 @@ pub fn show_prohibited_processes_preflight(detected: &[String]) -> PreflightActi
     }
     dlg.body.pack_start(&kill_all_btn, false, false, 2);
 
-    let hint = gtk::Label::new(Some(
-        "Close these applications now (you can still switch windows), then click Recheck.",
-    ));
-    hint.set_xalign(0.0);
-    hint.set_line_wrap(true);
-    hint.style_context().add_class("seb-secondary-text");
-    dlg.body.pack_start(&hint, false, false, 0);
-
     if dlg.run(focus_btn.map(|b| b.upcast())) == gtk::ResponseType::Accept {
         PreflightAction::Recheck
     } else {
@@ -947,14 +970,22 @@ pub fn show_exam_selector(parent: Option<&gtk::Window>, exams: &[ExamInfo]) -> O
     }
 
     let mut dlg = SebModal::new(parent, "Select Exam", gtk::ResponseType::Cancel);
-    dlg.set_default_size(420, 280);
-    let _ = dlg.add_buttons(&[
+    dlg.set_default_size(560, 320);
+    let ok_btn = dlg.add_buttons(&[
         ("Cancel", gtk::ResponseType::Cancel, false),
         ("Start Exam", gtk::ResponseType::Ok, true),
     ]);
 
+    let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+    scroll.set_min_content_width(520);
+    scroll.set_min_content_height(190);
+    scroll.set_hexpand(true);
+
     let list = gtk::ListBox::new();
+    list.style_context().add_class("seb-file-list");
     list.set_selection_mode(gtk::SelectionMode::Single);
+    list.set_activate_on_single_click(false);
     for exam in exams {
         let text = if exam.lms_name.is_empty() {
             exam.name.clone()
@@ -963,19 +994,46 @@ pub fn show_exam_selector(parent: Option<&gtk::Window>, exams: &[ExamInfo]) -> O
         };
         let lbl = gtk::Label::new(Some(&text));
         lbl.set_xalign(0.0);
-        lbl.set_margin_top(6);
-        lbl.set_margin_bottom(6);
+        lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        lbl.set_margin_top(7);
+        lbl.set_margin_bottom(7);
         lbl.set_margin_start(8);
+        lbl.set_margin_end(8);
         list.add(&lbl);
+    }
+
+    let selected_idx = Rc::new(Cell::new(0i32));
+    {
+        let sel = Rc::clone(&selected_idx);
+        list.connect_row_selected(move |_, row_opt| {
+            if let Some(r) = row_opt {
+                if r.index() >= 0 {
+                    sel.set(r.index());
+                }
+            }
+        });
+    }
+    {
+        let sel = Rc::clone(&selected_idx);
+        let ok_c = ok_btn.clone();
+        list.connect_row_activated(move |_, row| {
+            if row.index() >= 0 {
+                sel.set(row.index());
+            }
+            if let Some(ref b) = ok_c {
+                b.clicked();
+            }
+        });
     }
     if let Some(first) = list.row_at_index(0) {
         list.select_row(Some(&first));
     }
-    dlg.body.pack_start(&list, true, true, 0);
+    scroll.add(&list);
+    dlg.body.pack_start(&scroll, true, true, 0);
 
-    let list_c = list.clone();
-    let resp = dlg.run(Some(list.upcast()));
-    let idx = list_c.selected_row().map(|r| r.index()).unwrap_or(-1);
+    // Focus Start Exam (default button) so Enter starts the selected exam instead of clicking Cancel!
+    let resp = dlg.run(ok_btn.map(|b| b.upcast()));
+    let idx = selected_idx.get();
 
     if resp == gtk::ResponseType::Ok && idx >= 0 {
         exams.get(idx as usize).cloned()
@@ -1010,34 +1068,125 @@ pub fn show_server_failure(
     }
 }
 
+fn generate_ephemeral_session_id() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut bytes);
+    } else {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        bytes[..16].copy_from_slice(&now.to_le_bytes());
+    }
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Builds a privacy-safe minimal Verificator QR payload:
+/// ONLY compatibility version, Configuration Key, Browser Exam Key, and an ephemeral random session ID.
+/// Never includes hostname, username, IP address, MAC address, or OS/hardware info.
+pub fn build_verificator_qr_payload(compat_ver: &str, config_key: &str, bek: &str) -> String {
+    serde_json::json!({
+        "v": compat_ver,
+        "ck": config_key,
+        "bek": bek,
+        "s": generate_ephemeral_session_id(),
+    })
+    .to_string()
+}
+
+pub fn render_qr_pixbuf(payload: &str, size_px: i32) -> Option<gdk_pixbuf::Pixbuf> {
+    let code = qrcode::QrCode::new(payload.as_bytes()).ok()?;
+    let width = code.width();
+    if width == 0 {
+        return None;
+    }
+    let quiet = 4usize;
+    let total_modules = width + quiet * 2;
+    let scale = (size_px as usize / total_modules).max(2);
+    let img_px = (total_modules * scale) as i32;
+
+    let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, img_px, img_px).ok()?;
+    {
+        let cr = cairo::Context::new(&surf).ok()?;
+        cr.set_source_rgb(1.0, 1.0, 1.0);
+        let _ = cr.paint();
+        cr.set_source_rgb(0.0, 0.0, 0.0);
+        for y in 0..width {
+            for x in 0..width {
+                if code[(x, y)] == qrcode::Color::Dark {
+                    cr.rectangle(
+                        ((x + quiet) * scale) as f64,
+                        ((y + quiet) * scale) as f64,
+                        scale as f64,
+                        scale as f64,
+                    );
+                }
+            }
+        }
+        let _ = cr.fill();
+    }
+    surf.flush();
+    gdk::pixbuf_get_from_surface(&surf, 0, 0, img_px, img_px)
+}
+
 pub fn show_verificator_dialog(
     parent: Option<&gtk::Window>,
     app_ver: &str,
     compat_ver: &str,
     config_key: &str,
     bek: &str,
+    privacy_first: bool,
 ) {
-    let mut dlg = SebModal::new(parent, "SEB Verificator", gtk::ResponseType::Close);
-    dlg.set_default_size(560, 280);
-    let focus_btn = dlg.add_buttons(&[("Close", gtk::ResponseType::Close, true)]);
+    let mut dlg = SebModal::new(
+        parent,
+        i18n::tr(TextKey::VerificatorTitle),
+        gtk::ResponseType::Close,
+    );
+    dlg.set_default_size(640, 380);
+    let focus_btn = dlg.add_buttons(&[(i18n::tr(TextKey::CloseButton), gtk::ResponseType::Close, true)]);
 
     let hdr = gtk::Label::new(None);
-    hdr.set_markup("<b>Safe Exam Browser Client Verification</b>");
+    hdr.set_markup(&format!(
+        "<b>{}</b>",
+        assets::escape_html(i18n::tr(TextKey::VerificatorHeader))
+    ));
     hdr.set_xalign(0.0);
     dlg.body.pack_start(&hdr, false, false, 0);
 
-    let info = gtk::Label::new(Some(&format!(
-        "Linux Version: {app_ver}  |  SEB Compatibility: {compat_ver}"
-    )));
+    let info_text = if privacy_first {
+        format!("SEB Version: {compat_ver}")
+    } else {
+        format!("Linux Version: {app_ver}  |  SEB Compatibility: {compat_ver}")
+    };
+    let info = gtk::Label::new(Some(&info_text));
     info.set_xalign(0.0);
     info.style_context().add_class("seb-secondary-text");
     dlg.body.pack_start(&info, false, false, 0);
 
+    let content_row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    let qr_payload = build_verificator_qr_payload(compat_ver, config_key, bek);
+    if let Some(pb) = render_qr_pixbuf(&qr_payload, 196) {
+        let qr_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let qr_img = gtk::Image::from_pixbuf(Some(&pb));
+        qr_img.set_halign(gtk::Align::Center);
+        qr_box.pack_start(&qr_img, false, false, 0);
+        content_row.pack_start(&qr_box, false, false, 0);
+    }
+
+    let fields_col = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let mk_field = |label: &str, value: &str| {
         let vb = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let l = gtk::Label::new(Some(label));
         l.set_xalign(0.0);
         let e = gtk::Entry::new();
+        disable_native_popup_menu(&e);
         e.set_text(if value.is_empty() { "(none)" } else { value });
         e.set_editable(false);
         e.style_context().add_class("seb-url-entry");
@@ -1047,10 +1196,59 @@ pub fn show_verificator_dialog(
         vb
     };
 
-    dlg.body.pack_start(&mk_field("Configuration Key (CK):", config_key), false, false, 0);
-    dlg.body.pack_start(&mk_field("Browser Exam Key (BEK):", bek), false, false, 0);
+    fields_col.pack_start(
+        &mk_field(i18n::tr(TextKey::VerificatorConfigKey), config_key),
+        false,
+        false,
+        0,
+    );
+    fields_col.pack_start(
+        &mk_field(i18n::tr(TextKey::VerificatorBek), bek),
+        false,
+        false,
+        0,
+    );
+    content_row.pack_start(&fields_col, true, true, 0);
+    dlg.body.pack_start(&content_row, true, true, 6);
 
     dlg.run(focus_btn.map(|b| b.upcast()));
+}
+
+pub fn show_proctoring_disclaimer(parent: Option<&gtk::Window>) -> bool {
+    let mut dlg = SebModal::new(
+        parent,
+        i18n::tr(TextKey::ProctoringDisclaimerTitle),
+        gtk::ResponseType::Cancel,
+    );
+    dlg.set_default_size(520, 220);
+    let accept_btn = dlg.add_buttons(&[
+        (
+            i18n::tr(TextKey::ProctoringDisclaimerCancel),
+            gtk::ResponseType::Cancel,
+            false,
+        ),
+        (
+            i18n::tr(TextKey::ProctoringDisclaimerAccept),
+            gtk::ResponseType::Accept,
+            true,
+        ),
+    ]);
+
+    let hdr = gtk::Label::new(None);
+    hdr.set_markup(&format!(
+        "<b>{}</b>",
+        assets::escape_html(i18n::tr(TextKey::ProctoringDisclaimerHeading))
+    ));
+    hdr.set_xalign(0.0);
+    dlg.body.pack_start(&hdr, false, false, 4);
+
+    let body = gtk::Label::new(Some(i18n::tr(TextKey::ProctoringDisclaimerBody)));
+    body.set_line_wrap(true);
+    body.set_xalign(0.0);
+    body.set_max_width_chars(62);
+    dlg.body.pack_start(&body, true, true, 4);
+
+    dlg.run(accept_btn.map(|b| b.upcast())) == gtk::ResponseType::Accept
 }
 
 pub const LIVE_LOG_SWITCHER_ID: u64 = u64::MAX;
@@ -1165,6 +1363,7 @@ pub fn show_live_log_viewer(_parent: Option<&gtk::Window>, logs: Rc<RefCell<Vec<
     let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
     scroll.style_context().add_class("seb-log-scroll");
     let view = gtk::TextView::new();
+    disable_native_popup_menu(&view);
     view.style_context().add_class("seb-log-view");
     view.set_editable(false);
     view.set_monospace(true);
@@ -1402,8 +1601,49 @@ fn matches_mime_or_ext(path: &Path, filters: &[String]) -> bool {
     false
 }
 
-/// Custom SEB File System Dialog (4.3) — allows browsing ALL folders cleanly in SEB's
-/// native light theme (Up, Home, Downloads, Root `/`, editable path bar, folder & file list).
+/// Checks whether `candidate` stays canonically inside `base_dir` (for sandboxed FileSystemDialog).
+pub fn is_path_within_base(candidate: &Path, base_dir: &Path) -> bool {
+    let Ok(canon_base) = std::fs::canonicalize(base_dir) else {
+        return false;
+    };
+    if let Ok(canon_cand) = std::fs::canonicalize(candidate) {
+        return canon_cand.starts_with(&canon_base);
+    }
+    // For non-existent save targets, verify the parent directory is canonically within base_dir
+    if let Some(parent) = candidate.parent() {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.starts_with(&canon_base);
+        }
+    }
+    false
+}
+
+/// Formats a directory label for FileSystemDialog respecting `show_full_path` (hides `/home/<user>` when false).
+pub fn format_dialog_dir_display(dir: &Path, base_dir: &Path, show_full_path: bool) -> String {
+    if show_full_path {
+        return dir.to_string_lossy().to_string();
+    }
+    if let (Ok(cd), Ok(cb)) = (std::fs::canonicalize(dir), std::fs::canonicalize(base_dir)) {
+        if let Ok(rel) = cd.strip_prefix(&cb) {
+            if rel.as_os_str().is_empty() {
+                return cb
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Files")
+                    .to_string();
+            }
+            return format!("./{}", rel.to_string_lossy());
+        }
+    }
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Folder")
+        .to_string()
+}
+
+/// Custom SEB File System Dialog — enforces `allow_custom_location` directory sandboxing and
+/// `show_full_path` privacy hiding (`browserShowFileSystemElementPath`).
+#[allow(clippy::too_many_arguments)]
 fn run_seb_file_system_dialog(
     parent: Option<&gtk::Window>,
     title: &str,
@@ -1411,29 +1651,41 @@ fn run_seb_file_system_dialog(
     save_mode: bool,
     suggested_name: Option<&str>,
     select_multiple: bool,
+    allow_custom_location: bool,
+    show_full_path: bool,
     mime_types: &[String],
 ) -> Vec<PathBuf> {
     let mut dlg = SebModal::new(parent, title, gtk::ResponseType::Cancel);
     dlg.set_default_size(700, 480);
 
-    let accept_label = if save_mode { "Save" } else { "Open" };
+    let accept_label = if save_mode {
+        i18n::tr(TextKey::FileDialogSaveButton)
+    } else {
+        i18n::tr(TextKey::FileDialogSelectButton)
+    };
     let accept_btn_opt = dlg.add_buttons(&[
-        ("Cancel", gtk::ResponseType::Cancel, false),
+        (i18n::tr(TextKey::FileDialogCancelButton), gtk::ResponseType::Cancel, false),
         (accept_label, gtk::ResponseType::Accept, true),
     ]);
 
     let initial_dir = if start_dir.is_dir() {
         start_dir.to_path_buf()
     } else {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"))
+        let _ = std::fs::create_dir_all(start_dir);
+        if start_dir.is_dir() {
+            start_dir.to_path_buf()
+        } else {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/"))
+        }
     };
+    let sandbox_root = Rc::new(initial_dir.clone());
     let current_dir = Rc::new(RefCell::new(initial_dir));
     let show_all_files = Rc::new(Cell::new(mime_types.is_empty()));
     let entries_data: Rc<RefCell<Vec<(PathBuf, bool)>>> = Rc::new(RefCell::new(Vec::new()));
 
-    // Top navigation bar: [↑] [Home] [Downloads] [/] [Path Entry]
+    // Top navigation bar: [↑] [Home] [Downloads] [/] [Path Entry] (restricted when !allow_custom_location)
     let nav_bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let up_btn = gtk::Button::with_label("↑ Up");
     up_btn.set_tooltip_text(Some("Parent folder"));
@@ -1441,11 +1693,26 @@ fn run_seb_file_system_dialog(
     let dl_btn = gtk::Button::with_label("Downloads");
     let root_btn = gtk::Button::with_label("/");
     let path_entry = gtk::Entry::new();
-    path_entry.set_text(&current_dir.borrow().to_string_lossy());
+    disable_native_popup_menu(&path_entry);
+    path_entry.set_text(&format_dialog_dir_display(
+        &current_dir.borrow(),
+        &sandbox_root,
+        show_full_path,
+    ));
     nav_bar.pack_start(&up_btn, false, false, 0);
-    nav_bar.pack_start(&home_btn, false, false, 0);
-    nav_bar.pack_start(&dl_btn, false, false, 0);
-    nav_bar.pack_start(&root_btn, false, false, 0);
+    if allow_custom_location {
+        nav_bar.pack_start(&home_btn, false, false, 0);
+        nav_bar.pack_start(&dl_btn, false, false, 0);
+        nav_bar.pack_start(&root_btn, false, false, 0);
+    } else {
+        path_entry.set_editable(false);
+        path_entry.set_can_focus(false);
+        path_entry.style_context().add_class("readonly");
+    }
+    if !show_full_path {
+        path_entry.set_editable(false);
+        path_entry.style_context().add_class("readonly");
+    }
     nav_bar.pack_start(&path_entry, true, true, 0);
     dlg.body.pack_start(&nav_bar, false, false, 4);
 
@@ -1482,6 +1749,7 @@ fn run_seb_file_system_dialog(
     let bottom_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let name_lbl = gtk::Label::new(Some(if save_mode { "File name:" } else { "Selected:" }));
     let name_entry = gtk::Entry::new();
+    disable_native_popup_menu(&name_entry);
     if let Some(sn) = suggested_name {
         name_entry.set_text(sn);
     }
@@ -1501,7 +1769,9 @@ fn run_seb_file_system_dialog(
     let populate: Rc<dyn Fn(&Path)> = {
         let lb = list_box.clone();
         let pe = path_entry.clone();
+        let ub = up_btn.clone();
         let cd = Rc::clone(&current_dir);
+        let sr = Rc::clone(&sandbox_root);
         let ed = Rc::clone(&entries_data);
         let sa = Rc::clone(&show_all_files);
         let fv = Rc::clone(&filters_vec);
@@ -1511,8 +1781,15 @@ fn run_seb_file_system_dialog(
             } else {
                 return;
             };
+            if !allow_custom_location && !is_path_within_base(&target, &sr) {
+                return;
+            }
             *cd.borrow_mut() = target.clone();
-            pe.set_text(&target.to_string_lossy());
+            pe.set_text(&format_dialog_dir_display(&target, &sr, show_full_path));
+            let can_go_up = target
+                .parent()
+                .is_some_and(|p| allow_custom_location || is_path_within_base(p, &sr));
+            ub.set_sensitive(can_go_up);
             // Clear backing vector BEFORE removing widgets so row_selected never sees stale indices
             ed.borrow_mut().clear();
             for child in lb.children() {
@@ -1539,16 +1816,18 @@ fn run_seb_file_system_dialog(
             dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
             files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
 
-            // Parent folder entry at top when not at /
-            if let Some(parent_p) = target.parent() {
-                let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-                let ico = gtk::Image::from_icon_name(Some("go-up"), gtk::IconSize::Menu);
-                let lbl = gtk::Label::new(Some(".. (Parent Folder)"));
-                lbl.set_xalign(0.0);
-                row.pack_start(&ico, false, false, 0);
-                row.pack_start(&lbl, true, true, 0);
-                ed.borrow_mut().push((parent_p.to_path_buf(), true));
-                lb.add(&row);
+            // Parent folder entry at top only when permitted within sandbox
+            if can_go_up {
+                if let Some(parent_p) = target.parent() {
+                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                    let ico = gtk::Image::from_icon_name(Some("go-up"), gtk::IconSize::Menu);
+                    let lbl = gtk::Label::new(Some(".. (Parent Folder)"));
+                    lbl.set_xalign(0.0);
+                    row.pack_start(&ico, false, false, 0);
+                    row.pack_start(&lbl, true, true, 0);
+                    ed.borrow_mut().push((parent_p.to_path_buf(), true));
+                    lb.add(&row);
+                }
             }
 
             for (name, p) in dirs {
@@ -1622,9 +1901,13 @@ fn run_seb_file_system_dialog(
     }
     {
         let pop = Rc::clone(&populate);
+        let sr = Rc::clone(&sandbox_root);
         path_entry.connect_activate(move |e| {
+            if !allow_custom_location || !show_full_path {
+                return;
+            }
             let p = PathBuf::from(e.text().as_str().trim());
-            if p.is_dir() {
+            if p.is_dir() && (allow_custom_location || is_path_within_base(&p, &sr)) {
                 pop(&p);
             }
         });
@@ -1642,20 +1925,29 @@ fn run_seb_file_system_dialog(
     {
         let ed = Rc::clone(&entries_data);
         let ne = name_entry.clone();
-        list_box.connect_row_selected(move |_, row_opt| {
-            if let Some(r) = row_opt {
-                let idx = r.index();
-                if idx >= 0 {
-                    if let Ok(guard) = ed.try_borrow() {
-                        if let Some((path, is_dir)) = guard.get(idx as usize) {
-                            if !*is_dir {
-                                if let Some(n) = path.file_name().and_then(|x| x.to_str()) {
-                                    ne.set_text(n);
-                                }
-                            }
-                        }
+        list_box.connect_selected_rows_changed(move |lb| {
+            let Ok(guard) = ed.try_borrow() else {
+                return;
+            };
+            let names: Vec<String> = lb
+                .selected_rows()
+                .iter()
+                .filter_map(|r| {
+                    let idx = r.index();
+                    if idx < 0 {
+                        return None;
                     }
-                }
+                    let (path, is_dir) = guard.get(idx as usize)?;
+                    if *is_dir {
+                        return None;
+                    }
+                    path.file_name()
+                        .and_then(|x| x.to_str())
+                        .map(|s| s.to_string())
+                })
+                .collect();
+            if !names.is_empty() {
+                ne.set_text(&names.join(", "));
             }
         });
     }
@@ -1706,14 +1998,18 @@ fn run_seb_file_system_dialog(
         if fname.is_empty() {
             return Vec::new();
         }
-        return vec![current_dir.borrow().join(fname)];
+        let target = current_dir.borrow().join(fname);
+        if !allow_custom_location && !is_path_within_base(&target, &sandbox_root) {
+            return Vec::new();
+        }
+        return vec![target];
     }
 
     let mut out = Vec::new();
     for row in list_box.selected_rows() {
         let idx = row.index() as usize;
         if let Some((path, is_dir)) = entries_data.borrow().get(idx) {
-            if !*is_dir {
+            if !*is_dir && (allow_custom_location || is_path_within_base(path, &sandbox_root)) {
                 out.push(path.clone());
             }
         }
@@ -1722,7 +2018,9 @@ fn run_seb_file_system_dialog(
         let typed = name_entry.text().trim().to_string();
         if !typed.is_empty() {
             let candidate = current_dir.borrow().join(typed);
-            if candidate.is_file() {
+            if candidate.is_file()
+                && (allow_custom_location || is_path_within_base(&candidate, &sandbox_root))
+            {
                 out.push(candidate);
             }
         }
@@ -1730,18 +2028,19 @@ fn run_seb_file_system_dialog(
     out
 }
 
-/// Custom SEB upload file chooser (4.3: browse all folders cleanly in SEB theme).
+/// Custom SEB upload file chooser enforcing `allow_custom_location` & `show_full_path`.
 pub fn show_upload_file_chooser(
     parent: Option<&gtk::Window>,
     base_dir: &Path,
     select_multiple: bool,
-    _allow_custom_location: bool,
+    allow_custom_location: bool,
+    show_full_path: bool,
     mime_types: &[String],
 ) -> Vec<PathBuf> {
     let title = if select_multiple {
-        "Select Files to Upload"
+        i18n::tr(TextKey::FileDialogUploadMultiple)
     } else {
-        "Select File to Upload"
+        i18n::tr(TextKey::FileDialogUploadSingle)
     };
     run_seb_file_system_dialog(
         parent,
@@ -1750,23 +2049,52 @@ pub fn show_upload_file_chooser(
         false,
         None,
         select_multiple,
+        allow_custom_location,
+        show_full_path,
         mime_types,
     )
 }
 
-/// Custom SEB Save-As dialog for downloads (4.3: browse all folders cleanly in SEB theme).
+/// Custom SEB Save-As dialog for downloads.
 pub fn show_save_download_dialog(
     parent: Option<&gtk::Window>,
     base_dir: &Path,
     suggested_name: &str,
+    allow_custom_location: bool,
+    show_full_path: bool,
 ) -> Option<PathBuf> {
     run_seb_file_system_dialog(
         parent,
-        "Save Download",
+        i18n::tr(TextKey::FileDialogSaveDownload),
         base_dir,
         true,
         Some(suggested_name),
         false,
+        allow_custom_location,
+        show_full_path,
+        &[],
+    )
+    .into_iter()
+    .next()
+}
+
+/// Custom SEB executable chooser for `WhitelistApplication.allow_custom_path`.
+pub fn show_choose_executable_dialog(
+    parent: Option<&gtk::Window>,
+    app_name: &str,
+    show_full_path: bool,
+) -> Option<PathBuf> {
+    let start = Path::new("/usr/bin");
+    let title = format!("Locate Application: {app_name}");
+    run_seb_file_system_dialog(
+        parent,
+        &title,
+        start,
+        false,
+        None,
+        false,
+        true,
+        show_full_path,
         &[],
     )
     .into_iter()
@@ -1804,6 +2132,8 @@ fn discover_cups_printers() -> Vec<String> {
 pub fn show_print_dialog(
     parent: Option<&gtk::Window>,
     default_dir: &Path,
+    allow_custom_location: bool,
+    show_full_path: bool,
 ) -> Option<PrintJobConfig> {
     let mut dlg = SebModal::new(parent, "Print", gtk::ResponseType::Cancel);
     dlg.set_default_size(460, -1);
@@ -1846,8 +2176,14 @@ pub fn show_print_dialog(
     let pdf_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let pdf_lbl = gtk::Label::new(Some("File:"));
     let pdf_entry = gtk::Entry::new();
+    disable_native_popup_menu(&pdf_entry);
     pdf_entry.style_context().add_class("seb-url-entry");
-    pdf_entry.set_text(&pdf_path.borrow().to_string_lossy());
+    let display_pdf = if show_full_path {
+        pdf_path.borrow().to_string_lossy().to_string()
+    } else {
+        "output.pdf".to_string()
+    };
+    pdf_entry.set_text(&display_pdf);
     pdf_entry.set_editable(false);
     let choose_btn = gtk::Button::with_label("Choose...");
     choose_btn.set_can_focus(false);
@@ -1855,19 +2191,28 @@ pub fn show_print_dialog(
         let p_ref = Rc::clone(&pdf_path);
         let e_c = pdf_entry.clone();
         let parent_owned = parent.cloned();
+        let base_dir_owned = default_dir.to_path_buf();
         choose_btn.connect_clicked(move |_| {
             let cur = p_ref.borrow().clone();
-            let dir = cur
-                .parent()
-                .filter(|d| d.is_dir())
-                .map(Path::to_path_buf)
-                .unwrap_or_else(std::env::temp_dir);
+            let dir = if allow_custom_location {
+                cur.parent()
+                    .filter(|d| d.is_dir())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| base_dir_owned.clone())
+            } else {
+                base_dir_owned.clone()
+            };
             let fname = cur
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("output.pdf");
-            if let Some(mut chosen) = show_save_download_dialog(parent_owned.as_ref(), &dir, fname)
-            {
+            if let Some(mut chosen) = show_save_download_dialog(
+                parent_owned.as_ref(),
+                &dir,
+                fname,
+                allow_custom_location,
+                show_full_path,
+            ) {
                 if chosen
                     .extension()
                     .and_then(|e| e.to_str())
@@ -1876,7 +2221,16 @@ pub fn show_print_dialog(
                 {
                     chosen.set_extension("pdf");
                 }
-                e_c.set_text(&chosen.to_string_lossy());
+                let shown = if show_full_path {
+                    chosen.to_string_lossy().to_string()
+                } else {
+                    chosen
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("output.pdf")
+                        .to_string()
+                };
+                e_c.set_text(&shown);
                 *p_ref.borrow_mut() = chosen;
             }
         });
@@ -1995,4 +2349,135 @@ pub fn show_print_dialog(
         copies: copies_val.get().clamp(1, 99),
         landscape: landscape_val.get(),
     })
+}
+
+fn rgba_to_hex(c: gdk::RGBA) -> String {
+    let r = (c.red().clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (c.green().clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (c.blue().clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+fn parse_hex_rgba(text: &str) -> Option<gdk::RGBA> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(gdk::RGBA::new(
+        f64::from(r) / 255.0,
+        f64::from(g) / 255.0,
+        f64::from(b) / 255.0,
+        1.0,
+    ))
+}
+
+/// Custom frameless SEB Color Picker modal (replaces native `GtkColorChooserDialog` for `<input type="color">`).
+pub fn show_color_chooser_dialog(
+    parent: Option<&gtk::Window>,
+    initial: gdk::RGBA,
+) -> Option<gdk::RGBA> {
+    let mut dlg = SebModal::new(parent, "Select Color", gtk::ResponseType::Cancel);
+    dlg.set_default_size(340, -1);
+    let ok_btn = dlg.add_buttons(&[
+        ("Cancel", gtk::ResponseType::Cancel, false),
+        ("OK", gtk::ResponseType::Ok, true),
+    ]);
+
+    let selected = Rc::new(Cell::new(initial));
+
+    // Preview + Hex input row
+    let top_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let preview = gtk::DrawingArea::new();
+    preview.set_size_request(44, 28);
+    {
+        let sel = Rc::clone(&selected);
+        preview.connect_draw(move |da, cr| {
+            let w = da.allocated_width() as f64;
+            let h = da.allocated_height() as f64;
+            let c = sel.get();
+            cr.set_source_rgb(c.red(), c.green(), c.blue());
+            cr.rectangle(0.0, 0.0, w, h);
+            let _ = cr.fill();
+            cr.set_source_rgb(0.5, 0.5, 0.5);
+            cr.set_line_width(1.0);
+            cr.rectangle(0.5, 0.5, (w - 1.0).max(0.0), (h - 1.0).max(0.0));
+            let _ = cr.stroke();
+            glib::Propagation::Proceed
+        });
+    }
+    let hex_lbl = gtk::Label::new(Some("Hex:"));
+    let hex_entry = gtk::Entry::new();
+    disable_native_popup_menu(&hex_entry);
+    hex_entry.style_context().add_class("seb-url-entry");
+    hex_entry.set_text(&rgba_to_hex(initial));
+    hex_entry.set_width_chars(10);
+    {
+        let sel = Rc::clone(&selected);
+        let prev = preview.clone();
+        hex_entry.connect_changed(move |e| {
+            if let Some(rgba) = parse_hex_rgba(&e.text()) {
+                sel.set(rgba);
+                prev.queue_draw();
+            }
+        });
+    }
+    if let Some(ref btn) = ok_btn {
+        let b = btn.clone();
+        hex_entry.connect_activate(move |_| b.clicked());
+    }
+    top_row.pack_start(&preview, false, false, 0);
+    top_row.pack_start(&hex_lbl, false, false, 0);
+    top_row.pack_start(&hex_entry, true, true, 0);
+    dlg.body.pack_start(&top_row, false, false, 0);
+
+    // Preset color grid (6 columns x 4 rows)
+    const SWATCHES: [&str; 24] = [
+        "#000000", "#404040", "#808080", "#C0C0C0", "#E0E0E0", "#FFFFFF",
+        "#C62828", "#E53935", "#FB8C00", "#FDD835", "#43A047", "#00897B",
+        "#1E88E5", "#1E90FF", "#3949AB", "#8E24AA", "#D81B60", "#6D4C41",
+        "#FFCDD2", "#FFE0B2", "#FFF9C4", "#C8E6C9", "#BBDEFB", "#E1BEE7",
+    ];
+    let grid = gtk::Grid::new();
+    grid.set_row_spacing(6);
+    grid.set_column_spacing(6);
+    grid.set_column_homogeneous(true);
+    for (idx, hex) in SWATCHES.iter().enumerate() {
+        let rgba = parse_hex_rgba(hex).unwrap_or(initial);
+        let btn = gtk::Button::new();
+        btn.set_can_focus(false);
+        btn.style_context().add_class("seb-color-swatch");
+        let da = gtk::DrawingArea::new();
+        da.set_size_request(34, 22);
+        da.connect_draw(move |w_da, cr| {
+            let w = w_da.allocated_width() as f64;
+            let h = w_da.allocated_height() as f64;
+            cr.set_source_rgb(rgba.red(), rgba.green(), rgba.blue());
+            cr.rectangle(0.0, 0.0, w, h);
+            let _ = cr.fill();
+            glib::Propagation::Proceed
+        });
+        btn.add(&da);
+        let sel = Rc::clone(&selected);
+        let prev = preview.clone();
+        let entry_c = hex_entry.clone();
+        let hex_s = (*hex).to_string();
+        btn.connect_clicked(move |_| {
+            sel.set(rgba);
+            entry_c.set_text(&hex_s);
+            prev.queue_draw();
+        });
+        let col = (idx % 6) as i32;
+        let row = (idx / 6) as i32;
+        grid.attach(&btn, col, row, 1, 1);
+    }
+    dlg.body.pack_start(&grid, false, false, 4);
+
+    if dlg.run(ok_btn.map(|b| b.upcast())) == gtk::ResponseType::Ok {
+        Some(selected.get())
+    } else {
+        None
+    }
 }

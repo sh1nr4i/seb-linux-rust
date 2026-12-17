@@ -18,6 +18,8 @@ pub const TASKBAR_HEIGHT: i32 = 40;
 pub enum TaskbarAction {
     FocusWindow(u64),
     CloseWindow(u64),
+    OpenAdditionalResource(usize),
+    LaunchExternalApp(usize),
     ShowAbout,
     ShowLog,
     ShowVerificator,
@@ -25,6 +27,15 @@ pub enum TaskbarAction {
     LowerHand,
     ToggleOnScreenKeyboard,
     RequestQuit,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskbarWindowItem {
+    pub id: u64,
+    pub title: String,
+    pub is_main: bool,
+    pub is_active: bool,
+    pub is_minimized: bool,
 }
 
 pub struct SebTaskbar {
@@ -35,8 +46,9 @@ pub struct SebTaskbar {
     popup_body: gtk::Box,
     popup_anchor: RefCell<Option<gtk::Widget>>,
     popup_key: RefCell<String>,
-    window_items: RefCell<Vec<(u64, String, bool)>>,
+    window_items: RefCell<Vec<TaskbarWindowItem>>,
     hover_hide_gen: Cell<u64>,
+    add_res_bars: RefCell<Vec<(usize, gtk::Box)>>,
     ext_app_bars: RefCell<Vec<gtk::Box>>,
     proctoring_btn: gtk::Button,
     raise_hand_btn: Option<gtk::Button>,
@@ -62,17 +74,18 @@ impl SebTaskbar {
         window_overlay: &gtk::Overlay,
         on_action: Rc<dyn Fn(TaskbarAction)>,
     ) -> Rc<Self> {
+        let tb_cfg = &settings.user_interface.taskbar;
+        let tb_height = tb_cfg.height.clamp(28, 80);
+
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         root.style_context().add_class("seb-taskbar");
-        root.set_size_request(-1, TASKBAR_HEIGHT);
-
-        let tb_cfg = &settings.user_interface.taskbar;
+        root.set_size_request(-1, tb_height);
 
         let mk_icon_btn = |bytes: &[u8], tip: &str, width: i32| -> gtk::Button {
             let b = gtk::Button::new();
             b.style_context().add_class("seb-chrome-btn");
             b.set_can_focus(false);
-            b.set_size_request(width, TASKBAR_HEIGHT);
+            b.set_size_request(width, tb_height);
             b.set_tooltip_text(Some(tip));
             b.set_always_show_image(true);
             b.set_image(Some(&assets::image_from_bytes(bytes, 22, 22)));
@@ -80,12 +93,11 @@ impl SebTaskbar {
         };
 
         // =====================================================================
-        // Left: Scrollable Application Strip (50x40px SEB + External Apps
-        //       with 40x3px #1e90ff active bottom indicator bar!)
+        // Left: Scrollable Application Strip (50xH SEB + Additional Resources + External Apps)
         // =====================================================================
         let app_scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
         app_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
-        app_scroll.set_size_request(-1, TASKBAR_HEIGHT);
+        app_scroll.set_size_request(-1, tb_height);
         app_scroll.set_shadow_type(gtk::ShadowType::None);
         app_scroll.style_context().add_class("seb-app-scroll");
 
@@ -93,11 +105,11 @@ impl SebTaskbar {
         app_scroll.add(&app_strip);
         root.pack_start(&app_scroll, true, true, 0);
 
-        // Browser ApplicationControl (50x40 with #1e90ff bottom active bar)
+        // Browser ApplicationControl (50xH with #1e90ff bottom active bar)
         let browser_btn = gtk::Button::new();
         browser_btn.style_context().add_class("seb-chrome-btn");
         browser_btn.set_can_focus(false);
-        browser_btn.set_size_request(50, TASKBAR_HEIGHT);
+        browser_btn.set_size_request(50, tb_height);
         browser_btn.set_tooltip_text(Some("Safe Exam Browser"));
         let browser_btn_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let browser_icon = assets::image_from_bytes(assets::ICON_SEB_PNG, 22, 22);
@@ -110,13 +122,46 @@ impl SebTaskbar {
         browser_btn.add(&browser_btn_box);
         app_strip.pack_start(&browser_btn, false, false, 0);
 
+        // Additional Resources taskbar buttons (`additionalResources` with showButton=true)
+        let mut add_res_bars_vec: Vec<(usize, gtk::Box)> = Vec::new();
+        for (res_idx, res) in settings.browser.additional_resources.iter().enumerate() {
+            if !res.show_button {
+                continue;
+            }
+            let icon_bytes = if !res.icon_data.is_empty() {
+                res.icon_data.as_slice()
+            } else {
+                assets::ICON_SEB_PNG
+            };
+            let rb = gtk::Button::new();
+            rb.style_context().add_class("seb-chrome-btn");
+            rb.set_can_focus(false);
+            rb.set_size_request(50, tb_height);
+            rb.set_tooltip_text(Some(&res.title));
+            let vb = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            vb.pack_start(
+                &assets::image_from_bytes(icon_bytes, 22, 22),
+                true,
+                true,
+                0,
+            );
+            let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            bar.style_context().add_class("seb-taskbar-inactive-bar");
+            bar.set_size_request(40, 3);
+            bar.set_halign(gtk::Align::Center);
+            vb.pack_end(&bar, false, false, 0);
+            rb.add(&vb);
+            let cb = Rc::clone(&on_action);
+            rb.connect_clicked(move |_| cb(TaskbarAction::OpenAdditionalResource(res_idx)));
+            add_res_bars_vec.push((res_idx, bar));
+            app_strip.pack_start(&rb, false, false, 0);
+        }
+
         // Shared rectangular taskbar popup overlay (pure flat box, zero GTK '>' / 'v' arrow tails!)
-        // Keep `popup_layer` strictly ABOVE the 40px taskbar (`margin_bottom(TASKBAR_HEIGHT)`) so
-        // its scrim never intercepts clicks or steals pointer hover from bottom-bar buttons!
         let popup_layer = gtk::Overlay::new();
         popup_layer.set_halign(gtk::Align::Fill);
         popup_layer.set_valign(gtk::Align::Fill);
-        popup_layer.set_margin_bottom(TASKBAR_HEIGHT);
+        popup_layer.set_margin_bottom(tb_height);
         let scrim = gtk::EventBox::new();
         scrim.set_visible_window(false);
         scrim.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
@@ -157,7 +202,7 @@ impl SebTaskbar {
             let b = gtk::Button::new();
             b.style_context().add_class("seb-chrome-btn");
             b.set_can_focus(false);
-            b.set_size_request(50, TASKBAR_HEIGHT);
+            b.set_size_request(50, tb_height);
             b.set_tooltip_text(Some(&tip));
             let vb = gtk::Box::new(gtk::Orientation::Vertical, 0);
             vb.pack_start(
@@ -302,6 +347,7 @@ impl SebTaskbar {
             popup_key,
             window_items: RefCell::new(Vec::new()),
             hover_hide_gen: Cell::new(0),
+            add_res_bars: RefCell::new(add_res_bars_vec),
             ext_app_bars: RefCell::new(ext_bars),
             proctoring_btn,
             raise_hand_btn: raise_hand_btn.clone(),
@@ -363,7 +409,13 @@ impl SebTaskbar {
                     let wins = app.windows();
                     if wins.is_empty() {
                         t.hide_popup();
-                        app.start();
+                        if app.needs_custom_path() {
+                            drop(mgr);
+                            (t.on_action)(TaskbarAction::LaunchExternalApp(idx));
+                        } else {
+                            app.start();
+                            t.update_external_app_indicators(&mgr);
+                        }
                     } else if wins.len() == 1 {
                         t.hide_popup();
                         ManagedExternalApp::activate_window(&wins[0].x11_id);
@@ -396,7 +448,7 @@ impl SebTaskbar {
             let t = Rc::clone(&tb);
             browser_btn.connect_clicked(move |_| {
                 let len = t.window_items.borrow().len();
-                let first_id = t.window_items.borrow().first().map(|x| x.0);
+                let first_id = t.window_items.borrow().first().map(|x| x.id);
                 if len == 1 {
                     t.hide_popup();
                     if let Some(fid) = first_id {
@@ -584,10 +636,13 @@ impl SebTaskbar {
             pop_scroll.set_propagate_natural_height(true);
             let windows_list_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
             windows_list_box.set_size_request(260, -1);
-            for (id, title, is_main) in &windows {
+            for item in &windows {
                 let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
                 let btn = gtk::Button::new();
                 btn.style_context().add_class("seb-ac-win-row");
+                if item.is_active && !item.is_minimized {
+                    btn.style_context().add_class("seb-seg-active");
+                }
                 btn.set_can_focus(false);
                 let hb = gtk::Box::new(gtk::Orientation::Horizontal, 6);
                 hb.pack_start(
@@ -596,12 +651,17 @@ impl SebTaskbar {
                     false,
                     0,
                 );
-                let lbl = gtk::Label::new(Some(title));
+                let display_title = if item.is_minimized {
+                    format!("{} (Minimized)", item.title)
+                } else {
+                    item.title.clone()
+                };
+                let lbl = gtk::Label::new(Some(&display_title));
                 lbl.set_xalign(0.0);
                 lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
                 hb.pack_start(&lbl, true, true, 0);
                 btn.add(&hb);
-                let win_id = *id;
+                let win_id = item.id;
                 let t = Rc::clone(self);
                 btn.connect_clicked(move |_| {
                     t.hide_popup();
@@ -609,7 +669,7 @@ impl SebTaskbar {
                 });
                 row_box.pack_start(&btn, true, true, 0);
 
-                if !is_main {
+                if !item.is_main {
                     let close = gtk::Button::new();
                     close.style_context().add_class("seb-chrome-btn");
                     close.set_can_focus(false);
@@ -629,15 +689,39 @@ impl SebTaskbar {
         });
     }
 
-    pub fn update_window_list(&self, windows: &[(u64, String, bool)]) {
+    pub fn update_window_list(
+        &self,
+        windows: &[TaskbarWindowItem],
+        active_additional_resource: Option<usize>,
+        open_additional_resources: &[usize],
+    ) {
         *self.window_items.borrow_mut() = windows.to_vec();
+        let browser_is_active = active_additional_resource.is_none()
+            && windows.iter().any(|w| w.is_active && !w.is_minimized);
         let bar_ctx = self.browser_active_bar.style_context();
-        if windows.is_empty() {
-            bar_ctx.remove_class("seb-taskbar-active-bar");
-            bar_ctx.add_class("seb-taskbar-inactive-bar");
-        } else {
+        if browser_is_active {
             bar_ctx.remove_class("seb-taskbar-inactive-bar");
             bar_ctx.add_class("seb-taskbar-active-bar");
+        } else {
+            bar_ctx.remove_class("seb-taskbar-active-bar");
+            bar_ctx.add_class("seb-taskbar-inactive-bar");
+        }
+        // Update each Additional Resource taskbar button's active/inactive bottom indicator bar
+        for (res_idx, bar) in self.add_res_bars.borrow().iter() {
+            let ctx = bar.style_context();
+            if active_additional_resource == Some(*res_idx) {
+                ctx.remove_class("seb-taskbar-inactive-bar");
+                ctx.add_class("seb-taskbar-active-bar");
+                bar.show();
+            } else if open_additional_resources.contains(res_idx) {
+                ctx.remove_class("seb-taskbar-active-bar");
+                ctx.add_class("seb-taskbar-inactive-bar");
+                bar.show();
+            } else {
+                ctx.remove_class("seb-taskbar-active-bar");
+                ctx.add_class("seb-taskbar-inactive-bar");
+                bar.hide();
+            }
         }
     }
 
@@ -843,6 +927,7 @@ impl SebTaskbar {
             vb.pack_start(&hdr, false, false, 0);
 
             let entry = gtk::Entry::new();
+            crate::dialogs::disable_native_popup_menu(&entry);
             entry.style_context().add_class("seb-url-entry");
             entry.set_placeholder_text(Some(if raised {
                 "Lower your hand first to send a new message"

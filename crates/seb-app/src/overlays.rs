@@ -1,5 +1,7 @@
+use crate::applications::ApplicationManager;
 use crate::assets;
 use crate::browser_pane::BrowserPane;
+use crate::i18n::{self, TextKey};
 use crate::taskbar::audio_svg_for;
 use gtk::prelude::*;
 use seb_config::settings::{AppSettings, SessionMode, UserInterfaceMode};
@@ -101,8 +103,11 @@ impl ActionCenterOverlay {
         inner.set_margin_end(10);
         panel.pack_start(&inner, true, true, 0);
 
-        let header = gtk::Label::new(Some("Browser"));
-        header.set_markup("<b>Browser</b>");
+        let header = gtk::Label::new(Some(i18n::tr(TextKey::ActionCenterWindowsHeader)));
+        header.set_markup(&format!(
+            "<b>{}</b>",
+            assets::escape_html(i18n::tr(TextKey::ActionCenterWindowsHeader))
+        ));
         inner.pack_start(&header, false, false, 4);
 
         let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
@@ -141,7 +146,7 @@ impl ActionCenterOverlay {
         };
 
         if ac.show_application_info {
-            let (btn, _, _) = mk_tile(assets::ICON_ABOUT_SVG, "Information\nabout SEB");
+            let (btn, _, _) = mk_tile(assets::ICON_ABOUT_SVG, i18n::tr(TextKey::ActionCenterAbout));
             let cb = Rc::clone(&on_tile);
             let r = root.clone();
             btn.connect_clicked(move |_| {
@@ -152,7 +157,7 @@ impl ActionCenterOverlay {
         }
 
         if ac.show_application_log && settings.security.allow_application_log {
-            let (btn, _, _) = mk_tile(assets::ICON_LOG_SVG, "Application\nLog");
+            let (btn, _, _) = mk_tile(assets::ICON_LOG_SVG, i18n::tr(TextKey::ActionCenterLog));
             let cb = Rc::clone(&on_tile);
             let r = root.clone();
             btn.connect_clicked(move |_| {
@@ -163,7 +168,7 @@ impl ActionCenterOverlay {
         }
 
         let keyboard_label = if ac.show_keyboard_layout {
-            let (btn, _, lbl) = mk_tile(assets::keyboard_icon_svg(), "Keyboard");
+            let (btn, _, lbl) = mk_tile(assets::keyboard_icon_svg(), i18n::tr(TextKey::ActionCenterKeyboard));
             let cb = Rc::clone(&on_tile);
             let r = root.clone();
             btn.connect_clicked(move |_| {
@@ -177,7 +182,7 @@ impl ActionCenterOverlay {
         };
 
         let network_tile = if ac.show_network {
-            let (btn, img, lbl) = mk_tile(assets::ICON_WIFI_0_SVG, "Network");
+            let (btn, img, lbl) = mk_tile(assets::ICON_WIFI_0_SVG, i18n::tr(TextKey::ActionCenterNetwork));
             let cb = Rc::clone(&on_tile);
             let r = root.clone();
             btn.connect_clicked(move |_| {
@@ -191,7 +196,7 @@ impl ActionCenterOverlay {
         };
 
         let audio_tile = if ac.show_audio {
-            let (btn, img, lbl) = mk_tile(assets::ICON_AUDIO_100_SVG, "Audio");
+            let (btn, img, lbl) = mk_tile(assets::ICON_AUDIO_100_SVG, i18n::tr(TextKey::ActionCenterAudio));
             let cb = Rc::clone(&on_tile);
             let r = root.clone();
             btn.connect_clicked(move |_| {
@@ -207,8 +212,10 @@ impl ActionCenterOverlay {
         let battery_tile = {
             let st = platform.snapshot().battery;
             if st.available {
-                let (btn, img, lbl) =
-                    mk_tile(assets::ICON_BATTERY_SVG, &format!("Battery\n({}%)", st.percentage));
+                let (btn, img, lbl) = mk_tile(
+                    assets::ICON_BATTERY_SVG,
+                    &format!("{}\n({}%)", i18n::tr(TextKey::ActionCenterBattery), st.percentage),
+                );
                 let cb = Rc::clone(&on_tile);
                 let r = root.clone();
                 btn.connect_clicked(move |_| {
@@ -234,7 +241,7 @@ impl ActionCenterOverlay {
         let raise_hand_tile = if settings.session_mode == SessionMode::Server
             && settings.server.show_raise_hand
         {
-            let (btn, img, lbl) = mk_tile(assets::ICON_HAND_LOWERED_SVG, "Raise\nHand");
+            let (btn, img, lbl) = mk_tile(assets::ICON_HAND_LOWERED_SVG, i18n::tr(TextKey::ActionCenterRaiseHand));
             let cb = Rc::clone(&on_tile);
             let r = root.clone();
             btn.connect_clicked(move |_| {
@@ -249,7 +256,7 @@ impl ActionCenterOverlay {
 
         // Screen Proctoring status tile (shown only when proctoring active)
         let proctoring_tile = {
-            let (btn, img, lbl) = mk_tile(assets::ICON_PROCTORING_SVG, "Proctoring");
+            let (btn, img, lbl) = mk_tile(assets::ICON_PROCTORING_SVG, i18n::tr(TextKey::ActionCenterProctoring));
             btn.set_no_show_all(true);
             btn.hide();
             let cb = Rc::clone(&on_tile);
@@ -387,13 +394,15 @@ impl ActionCenterOverlay {
     pub fn toggle(
         &self,
         panes: &[Rc<BrowserPane>],
+        app_manager: &Rc<RefCell<ApplicationManager>>,
         snap: &PlatformSnapshot,
         on_focus: Rc<dyn Fn(u64)>,
+        on_launch_app: Rc<dyn Fn(usize)>,
     ) {
         if self.root.is_visible() {
             self.hide();
         } else {
-            self.refresh_windows(panes, on_focus);
+            self.refresh_windows(panes, app_manager, on_focus, on_launch_app);
             self.refresh_tiles(snap);
             self.root.set_no_show_all(false);
             self.root.show_all();
@@ -457,7 +466,13 @@ impl ActionCenterOverlay {
         self.root.is_visible()
     }
 
-    pub fn refresh_windows(&self, panes: &[Rc<BrowserPane>], on_focus: Rc<dyn Fn(u64)>) {
+    pub fn refresh_windows(
+        &self,
+        panes: &[Rc<BrowserPane>],
+        app_manager: &Rc<RefCell<ApplicationManager>>,
+        on_focus: Rc<dyn Fn(u64)>,
+        on_launch_app: Rc<dyn Fn(usize)>,
+    ) {
         for c in self.windows_box.children() {
             self.windows_box.remove(&c);
         }
@@ -484,6 +499,57 @@ impl ActionCenterOverlay {
                 cb(id);
             });
             self.windows_box.pack_start(&btn, false, false, 0);
+        }
+
+        let ext_items: Vec<(usize, String, String, bool)> = {
+            let mgr = app_manager.borrow();
+            mgr.apps
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.config.show_in_shell)
+                .map(|(idx, a)| (idx, a.display_title(), a.tooltip(), a.has_running_instances()))
+                .collect()
+        };
+        if !ext_items.is_empty() {
+            let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+            sep.set_margin_top(6);
+            sep.set_margin_bottom(4);
+            self.windows_box.pack_start(&sep, false, false, 0);
+
+            let apps_hdr = gtk::Label::new(None);
+            apps_hdr.set_markup(&format!(
+                "<b>{}</b>",
+                assets::escape_html(i18n::tr(TextKey::ActionCenterAppsHeader))
+            ));
+            apps_hdr.set_xalign(0.0);
+            self.windows_box.pack_start(&apps_hdr, false, false, 2);
+
+            for (idx, title, tip, running) in ext_items {
+                let btn = gtk::Button::new();
+                btn.style_context().add_class("seb-ac-win-row");
+                btn.set_can_focus(false);
+                btn.set_tooltip_text(Some(&tip));
+                let hb = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let icon = assets::image_from_bytes(assets::external_app_icon_svg(), 18, 18);
+                hb.pack_start(&icon, false, false, 0);
+                let label_text = if running {
+                    format!("{title} •")
+                } else {
+                    title
+                };
+                let lbl = gtk::Label::new(Some(&label_text));
+                lbl.set_xalign(0.0);
+                lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                hb.pack_start(&lbl, true, true, 0);
+                btn.add(&hb);
+                let cb = Rc::clone(&on_launch_app);
+                let r = self.root.clone();
+                btn.connect_clicked(move |_| {
+                    r.hide();
+                    cb(idx);
+                });
+                self.windows_box.pack_start(&btn, false, false, 0);
+            }
         }
         self.windows_box.show_all();
     }

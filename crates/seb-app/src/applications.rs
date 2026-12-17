@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use x11rb::connection::Connection as X11Connection;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConnectionExt as X11ConnectionExt, EventMask, InputFocus,
-    MapState, CLIENT_MESSAGE_EVENT,
+    AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as X11ConnectionExt, EventMask,
+    InputFocus, MapState, StackMode, CLIENT_MESSAGE_EVENT,
 };
 
 #[derive(Debug, Clone)]
@@ -45,19 +45,30 @@ impl ManagedExternalApp {
     }
 
     pub fn start(&mut self) {
+        if self.resolved_executable.as_os_str().is_empty() || !self.resolved_executable.is_file() {
+            return;
+        }
+        if !verify_binary_signature(&self.resolved_executable, &self.config.signature) {
+            return;
+        }
         let expanded_args: Vec<String> = self
             .config
             .arguments
             .iter()
             .map(|arg| std::env::var(arg).unwrap_or_else(|_| arg.clone()))
             .collect();
-        if let Ok(child) = Command::new(&self.resolved_executable)
-            .args(&expanded_args)
+        let mut cmd = Command::new(&self.resolved_executable);
+        cmd.args(&expanded_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+        // On Wayland sessions with XWayland available, prefer X11 backend for whitelisted child
+        // apps so SEB can discover and raise their windows cleanly via _NET_WM_PID / _NET_ACTIVE_WINDOW.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var_os("DISPLAY").is_some() {
+            cmd.env("GDK_BACKEND", "x11");
+            cmd.env("QT_QPA_PLATFORM", "xcb");
+        }
+        if let Ok(child) = cmd.spawn() {
             let pid = child.id();
             self.instances.push(RunningInstance {
                 child,
@@ -65,6 +76,21 @@ impl ManagedExternalApp {
                 windows: Vec::new(),
             });
         }
+    }
+
+    pub fn set_custom_executable(&mut self, path: PathBuf) -> bool {
+        if !self.config.allow_custom_path || !path.is_file() {
+            return false;
+        }
+        if !verify_binary_signature(&path, &self.config.signature) {
+            return false;
+        }
+        self.resolved_executable = path;
+        true
+    }
+
+    pub fn needs_custom_path(&self) -> bool {
+        self.config.allow_custom_path && !self.resolved_executable.is_file()
     }
 
     pub fn poll_windows(&mut self) {
@@ -108,6 +134,31 @@ impl ManagedExternalApp {
             return;
         };
         let root = screen.root;
+        if let (Ok(state_c), Ok(above_c)) = (
+            conn.intern_atom(false, b"_NET_WM_STATE"),
+            conn.intern_atom(false, b"_NET_WM_STATE_ABOVE"),
+        ) {
+            if let (Ok(state_r), Ok(above_r)) = (state_c.reply(), above_c.reply()) {
+                let ev = ClientMessageEvent {
+                    response_type: CLIENT_MESSAGE_EVENT,
+                    format: 32,
+                    sequence: 0,
+                    window: win,
+                    type_: state_r.atom,
+                    data: [1u32, above_r.atom, 0, 2, 0].into(),
+                };
+                let _ = conn.send_event(
+                    false,
+                    root,
+                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                    ev,
+                );
+            }
+        }
+        let _ = conn.configure_window(
+            win,
+            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+        );
         if let Ok(cookie) = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW") {
             if let Ok(reply) = cookie.reply() {
                 let ev = ClientMessageEvent {
@@ -157,17 +208,30 @@ impl ApplicationManager {
     pub fn initialize(whitelist: &[WhitelistApplication]) -> Self {
         let mut apps = Vec::new();
         for entry in whitelist {
-            if let Some(resolved) = resolve_executable(&entry.executable_path, &entry.executable_name)
-            {
+            let resolved = resolve_executable(
+                &entry.executable_path,
+                &entry.executable_name,
+                &entry.original_name,
+            );
+            if let Some(resolved_path) = resolved {
+                if !verify_binary_signature(&resolved_path, &entry.signature) {
+                    continue;
+                }
                 let mut managed = ManagedExternalApp {
                     config: entry.clone(),
-                    resolved_executable: resolved,
+                    resolved_executable: resolved_path,
                     instances: Vec::new(),
                 };
                 if entry.auto_start {
                     managed.start();
                 }
                 apps.push(managed);
+            } else if entry.allow_custom_path {
+                apps.push(ManagedExternalApp {
+                    config: entry.clone(),
+                    resolved_executable: PathBuf::new(),
+                    instances: Vec::new(),
+                });
             }
         }
         Self { apps }
@@ -192,33 +256,55 @@ impl Drop for ApplicationManager {
     }
 }
 
-fn resolve_executable(path_str: &str, exe_name: &str) -> Option<PathBuf> {
+/// Verifies an executable against a SHA-256 hex digest if `signature` is a 64-hex string.
+/// Empty or non-SHA256 (Windows Authenticode) signatures are accepted on Linux.
+pub fn verify_binary_signature(path: &Path, signature: &str) -> bool {
+    let sig = signature.trim();
+    if sig.is_empty() {
+        return true;
+    }
+    if sig.len() == 64 && sig.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        return seb_config::sha256_hex(&bytes).eq_ignore_ascii_case(sig);
+    }
+    true
+}
+
+pub fn resolve_executable(path_str: &str, exe_name: &str, original_name: &str) -> Option<PathBuf> {
     let trimmed_path = path_str.trim();
-    let trimmed_exe = exe_name.trim();
+    let candidates: Vec<&str> = [exe_name.trim(), original_name.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
     if !trimmed_path.is_empty() {
         let p = Path::new(trimmed_path);
         if p.is_file() {
             return Some(p.to_path_buf());
         }
-        if p.is_dir() && !trimmed_exe.is_empty() {
-            let joined = p.join(trimmed_exe);
-            if joined.is_file() {
-                return Some(joined);
+        if p.is_dir() {
+            for name in &candidates {
+                let joined = p.join(name);
+                if joined.is_file() {
+                    return Some(joined);
+                }
             }
         }
     }
-    if trimmed_exe.is_empty() {
-        return None;
-    }
-    let direct = Path::new(trimmed_exe);
-    if direct.is_file() {
-        return Some(direct.to_path_buf());
+    for name in &candidates {
+        let direct = Path::new(name);
+        if direct.is_file() {
+            return Some(direct.to_path_buf());
+        }
     }
     if let Ok(path_env) = std::env::var("PATH") {
         for dir in path_env.split(':') {
-            let cand = Path::new(dir).join(trimmed_exe);
-            if cand.is_file() {
-                return Some(cand);
+            for name in &candidates {
+                let cand = Path::new(dir).join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
             }
         }
     }
